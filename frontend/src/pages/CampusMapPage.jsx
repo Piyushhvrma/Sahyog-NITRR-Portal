@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { FaMapMarkerAlt, FaLayerGroup, FaRoute, FaBuilding } from 'react-icons/fa';
 import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
+import '../styles2/CampusMapPage.css';
 import L from 'leaflet';
 
 // Fix Leaflet marker icons in Vite/React
@@ -55,49 +56,40 @@ export default function CampusMapPage() {
   };
 
   return (
-    <div style={{
-      position: 'relative',
-      zIndex: 50,
-      width: '100%',
-      minHeight: '100vh',
-      backgroundColor: '#030712', // Solid dark background to block out any background images
-      color: '#f8fafc',
-      padding: '40px 16px'
-    }}>
-      <div className="max-w-7xl mx-auto space-y-8">
-        
+    <div className="campus-page">
+      <div className="campus-shell">
+
         {/* Header Section */}
-        <div className="text-center space-y-2">
-          <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
-            NIT Raipur <span className="text-blue-500">Interactive Campus Map</span>
+        <header className="campus-hero">
+          <span className="campus-hero-eyebrow">Campus View</span>
+          <h1 className="campus-hero-title">
+            NIT Raipur <span>Interactive Campus Map</span>
           </h1>
-          <p className="text-sm sm:text-base text-slate-400 max-w-xl mx-auto">
+          <p className="campus-hero-subtitle">
             Explore college buildings floor-by-floor and find precise routes across campus.
           </p>
-        </div>
+        </header>
 
         {/* Main Grid Layout */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-          
+        <div className="campus-layout">
+
           {/* Left Column: Building & Floor Selector */}
-          <div className="space-y-6">
-            
+          <aside className="campus-sidebar">
+
             {/* Buildings List */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl">
-              <h2 className="text-lg font-bold text-white flex items-center gap-2 mb-4">
-                <FaBuilding className="text-blue-500" /> Campus Buildings
+            <div className="campus-panel">
+              <h2 className="campus-panel-title">
+                <FaBuilding /> Campus Buildings
               </h2>
-              <div className="space-y-2">
+              <div className="campus-building-list">
                 {campusBuildings.map((b) => (
                   <button
                     key={b.id}
+                    type="button"
                     onClick={() => handleBuildingChange(b)}
-                    className={`w-full text-left px-4 py-3 rounded-xl text-sm font-medium transition-all duration-200 flex items-center justify-between ${
-                      selectedBuilding.id === b.id
-                        ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30 ring-2 ring-blue-400/50'
-                        : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800 hover:text-white border border-slate-700/50'
-                    }`}
+                    className={`campus-building-btn ${selectedBuilding.id === b.id ? 'is-active' : ''}`}
                   >
+                    <FaMapMarkerAlt className="campus-building-icon" />
                     <span>{b.name}</span>
                   </button>
                 ))}
@@ -105,20 +97,17 @@ export default function CampusMapPage() {
             </div>
 
             {/* Floor Selector */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl">
-              <h2 className="text-lg font-bold text-white flex items-center gap-2 mb-4">
-                <FaLayerGroup className="text-blue-500" /> Floor Level
+            <div className="campus-panel">
+              <h2 className="campus-panel-title">
+                <FaLayerGroup /> Floor Level
               </h2>
-              <div className="flex flex-wrap gap-2">
+              <div className="campus-floor-list">
                 {selectedBuilding.floors.map((floor, idx) => (
                   <button
                     key={idx}
+                    type="button"
                     onClick={() => setSelectedFloor(floor)}
-                    className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
-                      selectedFloor === floor
-                        ? 'bg-indigo-600 text-white ring-2 ring-indigo-400/50 shadow-md'
-                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'
-                    }`}
+                    className={`campus-floor-btn ${selectedFloor === floor ? 'is-active' : ''}`}
                   >
                     {floor}
                   </button>
@@ -127,57 +116,52 @@ export default function CampusMapPage() {
             </div>
 
             {/* Navigation / Route Finder */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl">
-              <h2 className="text-lg font-bold text-white flex items-center gap-2 mb-4">
-                <FaRoute className="text-blue-500" /> Point-to-Point Navigation
+            <div className="campus-panel">
+              <h2 className="campus-panel-title">
+                <FaRoute /> Point-to-Point Navigation
               </h2>
-              <form onSubmit={handleNavigate} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase mb-1">Starting Point / Room</label>
+              <form onSubmit={handleNavigate} className="campus-form">
+                <div className="campus-field">
+                  <label>Starting Point / Room</label>
                   <input
                     type="text"
                     placeholder="e.g. Main Entrance, Lab 1"
                     value={startPoint}
                     onChange={(e) => setStartPoint(e.target.value)}
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase mb-1">Destination Room / Dept</label>
+                <div className="campus-field">
+                  <label>Destination Room / Dept</label>
                   <input
                     type="text"
                     placeholder="e.g. HOD Cabin, Seminar Hall"
                     value={endPoint}
                     onChange={(e) => setEndPoint(e.target.value)}
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
-                <button
-                  type="submit"
-                  className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl shadow-lg transition-all text-sm"
-                >
+                <button type="submit" className="campus-submit">
                   Find Route & Directions
                 </button>
               </form>
             </div>
 
-          </div>
+          </aside>
 
           {/* Right Column: Interactive Leaflet Map Viewport */}
-          <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl flex flex-col justify-between">
-            
-            <div className="flex justify-between items-center border-b border-slate-800 pb-4 mb-4">
+          <section className="campus-panel campus-map-panel">
+
+            <div className="campus-map-head">
               <div>
-                <h3 className="text-xl font-bold text-white">{selectedBuilding.name}</h3>
-                <p className="text-sm text-blue-400 font-medium">Viewing: {selectedFloor}</p>
+                <h3>{selectedBuilding.name}</h3>
+                <p>Viewing: {selectedFloor}</p>
               </div>
-              <span className="px-3 py-1 bg-slate-800 text-slate-300 text-xs rounded-full border border-slate-700 font-semibold">
+              <span className="campus-live-badge">
                 Live Leaflet Map
               </span>
             </div>
 
             {/* Map Container with explicit height */}
-            <div className="rounded-xl border border-slate-800 overflow-hidden" style={{ height: '450px', width: '100%' }}>
+            <div className="campus-map-frame">
               <MapContainer 
                 center={selectedBuilding.coords} 
                 zoom={18} 
@@ -206,12 +190,12 @@ export default function CampusMapPage() {
             </div>
 
             {routeInfo && (
-              <div className="mt-4 text-left bg-slate-950 border border-blue-500/40 rounded-xl p-4 shadow-lg space-y-2">
-                <div className="flex justify-between text-xs font-semibold text-blue-400">
+              <div className="campus-route">
+                <div className="campus-route-head">
                   <span>ROUTE FOUND</span>
                   <span>{routeInfo.distance} • {routeInfo.time}</span>
                 </div>
-                <ul className="text-xs text-slate-300 space-y-1 list-disc pl-4">
+                <ul>
                   {routeInfo.steps.map((step, sIdx) => (
                     <li key={sIdx}>{step}</li>
                   ))}
@@ -219,11 +203,11 @@ export default function CampusMapPage() {
               </div>
             )}
 
-            <div className="mt-4 text-center text-xs text-slate-500">
+            <div className="campus-map-footnote">
               NIT Raipur Campus Navigation System • Powered by Leaflet & OpenStreetMap
             </div>
 
-          </div>
+          </section>
 
         </div>
 

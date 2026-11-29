@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { FaSearch, FaUser } from 'react-icons/fa';
+import '../styles2/TeamPage.css';
 
 const domainSections = [
   {
@@ -197,23 +198,24 @@ export default function TeamPage() {
   }).filter(Boolean);
 
   return (
-    <div className="w-full min-h-screen bg-slate-950 text-slate-100 py-12 px-4 sm:px-6 lg:px-8">
-      <div className="max-w-7xl mx-auto space-y-12">
-        
+    <div className="team-page">
+      <div className="team-shell">
+
         {/* Header Section */}
-        <div className="text-center space-y-3">
-          <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight text-white">
-            Sahyog Club <span className="text-blue-500">Team Directory</span>
+        <header className="team-hero">
+          <span className="team-hero-eyebrow">Team Sahyog</span>
+          <h1 className="team-hero-title">
+            Sahyog Club <span>Team Directory</span>
           </h1>
-          <p className="text-base sm:text-lg text-slate-400 max-w-2xl mx-auto">
+          <p className="team-hero-subtitle">
             Explore our talented members and domain heads organized cleanly below.
           </p>
-        </div>
+        </header>
 
         {/* Filter Tabs & Search Bar */}
-        <div className="flex flex-col lg:flex-row justify-between items-center gap-4 bg-slate-900/90 p-4 rounded-2xl border border-slate-800 shadow-xl backdrop-blur-md">
-          
-          <div className="flex flex-wrap justify-center gap-2">
+        <div className="team-toolbar">
+
+          <div className="team-tabs">
             {[
               { id: 'all', label: 'All Domains' },
               { id: 'em', label: 'Event Management' },
@@ -226,20 +228,17 @@ export default function TeamPage() {
             ].map((tab) => (
               <button
                 key={tab.id}
+                type="button"
                 onClick={() => setSelectedDomain(tab.id)}
-                className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all duration-200 ${
-                  selectedDomain === tab.id
-                    ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30 ring-2 ring-blue-400/50'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700/60'
-                }`}
+                className={`team-tab ${selectedDomain === tab.id ? 'is-active' : ''}`}
               >
                 {tab.label}
               </button>
             ))}
           </div>
 
-          <div className="relative w-full lg:w-72">
-            <span className="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none text-slate-400">
+          <div className="team-search">
+            <span className="team-search-icon">
               <FaSearch size={14} />
             </span>
             <input
@@ -247,112 +246,55 @@ export default function TeamPage() {
               placeholder="Search member, role, branch..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 shadow-inner"
             />
           </div>
         </div>
 
         {/* Sections */}
         {filteredSections.length > 0 ? (
-          <div className="space-y-16">
+          <div className="team-sections">
             {filteredSections.map((section) => (
-              <div key={section.id} className="space-y-6">
-                
-                {/* Section Heading with blue underline */}
-                <div className="text-center sm:text-left">
-                  <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-wide inline-block pb-2 border-b-2 border-blue-500">
-                    {section.title}
-                  </h2>
+              <section key={section.id} className="team-section">
+
+                <div className="team-section-head">
+                  <h2>{section.title}</h2>
+                  <span className="team-section-count">
+                    {section.members.length} {section.members.length === 1 ? 'member' : 'members'}
+                  </span>
                 </div>
 
-                {/* Grid Container */}
-                <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))',
-                  gap: '24px'
-                }}>
+                <div className="team-grid">
                   {section.members.map((member, idx) => (
-                    <div 
-                      key={idx}
-                      style={{
-                        backgroundColor: '#224fb0',
-                        border: '1px solid #1f2937',
-                        borderRadius: '16px',
-                        padding: '24px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        textAlign: 'center',
-                        boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.3)'
-                      }}
-                    >
+                    <article key={idx} className="team-card">
                       {/* Avatar Box */}
-                      <div style={{
-                        width: '100px',
-                        height: '100px',
-                        borderRadius: '12px',
-                        backgroundColor: '#0a1429',
-                        border: '1px solid #1f2937',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        marginBottom: '20px'
-                      }}>
-                        <FaUser style={{ color: '#374151', fontSize: '36px' }} />
+                      <div className="team-avatar">
+                        <FaUser />
                       </div>
 
                       {/* Name */}
-                      <h3 style={{
-                        fontSize: '16px',
-                        fontWeight: 'bold',
-                        color: '#ffffff',
-                        textTransform: 'uppercase',
-                        letterSpacing: '0.05em',
-                        marginBottom: '4px'
-                      }}>
-                        {member.name}
-                      </h3>
+                      <h3 className="team-name">{member.name}</h3>
 
                       {/* Role (displays just Head, Core, or Mentor) */}
-                      <p style={{
-                        fontSize: '13px',
-                        color: '#9ca3af',
-                        fontWeight: '500',
-                        marginBottom: '20px'
-                      }}>
+                      <span className={`team-role team-role--${member.role.toLowerCase()}`}>
                         {member.role}
-                      </p>
+                      </span>
 
                       {/* Branch Badge */}
                       {member.branch && (
-                        <div style={{
-                          marginTop: 'auto',
-                          backgroundColor: '#13203b',
-                          border: '1px solid #1f2937',
-                          borderRadius: '8px',
-                          padding: '6px 16px',
-                        }}>
-                          <span style={{
-                            fontSize: '11px',
-                            fontWeight: 'bold',
-                            letterSpacing: '0.05em',
-                            color: '#d1d5db',
-                            textTransform: 'uppercase'
-                          }}>
-                            BRANCH: {member.branch}
-                          </span>
+                        <div className="team-branch">
+                          BRANCH: {member.branch}
                         </div>
                       )}
-                    </div>
+                    </article>
                   ))}
                 </div>
 
-              </div>
+              </section>
             ))}
           </div>
         ) : (
-          <div className="text-center py-20 bg-slate-900 rounded-2xl border border-slate-800">
-            <p className="text-slate-400 text-base">No team members found matching your search criteria.</p>
+          <div className="team-empty">
+            <p>No team members found matching your search criteria.</p>
           </div>
         )}
 
