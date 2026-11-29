@@ -11,13 +11,17 @@ const MAX_CONTEXT_CHARS = 9000;
 
 const COLLEGE_QUERY_PATTERNS = [
   /\b(?:nit|nitrr|college|campus|university|institute)\b/i,
-  /\b(?:academics?|semester|branch|department|course|subject|syllabus|exams?|examinations?|midterms?|finals?|attendance|hostels?|faculty|professors?|placements?|internships?|fees?|scholarships?|admissions?|timetable|classes|lectures?|labs?|laborator(?:y|ies)|librar(?:y|ies)|pyq|previous[\s-]?year|assignments?|homework|quizzes?|textbooks?|coursework|credits?|grades?|marks|results?|notices?|cgpa|sgpa|transcript|curriculum|stud(?:y|ies|ying)|mathematics|physics|chemistry|biology|engineering|integrals?|calculus|convocations?|enrollment|registration|tuition)\b/i,
+  /\b(?:academics?|semester|branch|department|course|subject|syllabus|exams?|examinations?|midterms?|finals?|attendance|hostels?|faculty|professors?|placements?|internships?|fees?|scholarships?|admissions?|timetable|classes|lectures?|labs?|laborator(?:y|ies)|librar(?:y|ies)|notes|pyq|previous[\s-]?year|assignments?|homework|quizzes?|textbooks?|coursework|credits?|grades?|marks|results?|notices?|cgpa|sgpa|transcript|curriculum|stud(?:y|ies|ying)|mathematics|physics|chemistry|biology|engineering|integrals?|calculus|convocations?|enrollment|registration|tuition)\b/i,
   /\b(?:end[\s-]?sem|mid[\s-]?sem|cse|ece|eee|mme|mechanical|civil|mining|biomedical|biotech|metallurgical|electrical|electronics|computer\s+science|information\s+technology|newton(?:'s)?(?:\s+second\s+law)?)\b/i,
   /\b(?:maths?|data\s+structures?|dbms|database\s+management\s+systems?|operating\s+systems?|computer\s+networks?)\b/i,
 ];
 const FOLLOW_UP_PATTERN =
   /^(?:(?:and|but)\s+)?(?:what about|how about|what if|and for|tell me more|can you explain (?:that|it|this)|explain (?:that|it|this)|what are (?:its|their)|what does (?:that|it|this)|how does (?:that|it|this)|(?:it|that|this|those|them|there|same)\b)/i;
-const FOLLOW_UP_REFERENCE_PATTERN = /\b(?:it|that|this|those|them|there|same|its|their)\b/i;
+// Hinglish follow-ups: "aur Graph Traversal ke baare mein...", "iske examples do", "usme kya hai".
+const HINGLISH_FOLLOW_UP_PATTERN =
+  /^(?:aur|also|phir|toh)\b|^(?:is|us|in|un)(?:ke|ka|ki|me|mein|se)\b/i;
+const FOLLOW_UP_REFERENCE_PATTERN =
+  /\b(?:it|that|this|those|them|there|same|its|their|iske|uske|isme|usme|iska|uska|inke|unke)\b/i;
 
 // Overview questions ("important topics", "syllabus", "unit") need breadth: notes such as
 // DS U4.pdf store one short heading per chunk, so 5 passages miss half the topics.
@@ -58,6 +62,7 @@ function isFollowUp(message) {
   const normalized = message.trim();
   return (
     FOLLOW_UP_PATTERN.test(normalized) ||
+    HINGLISH_FOLLOW_UP_PATTERN.test(normalized) ||
     (normalized.split(/\s+/).length <= 6 &&
       FOLLOW_UP_REFERENCE_PATTERN.test(normalized))
   );
@@ -88,7 +93,7 @@ function getRelevantHistory(history) {
     : [];
 }
 
-function getRequestConfig() {
+function getRequestConfig(path = "search") {
   const serviceUrl = (process.env.RAG_SERVICE_URL || "").trim();
   const secret = (process.env.RAG_SERVICE_SECRET || "").trim();
 
@@ -117,7 +122,7 @@ function getRequestConfig() {
   }
 
   baseUrl.pathname = `${baseUrl.pathname.replace(/\/+$/, "")}/`;
-  const endpoint = new URL("search", baseUrl);
+  const endpoint = new URL(path, baseUrl);
 
   const timeoutValue = process.env.RAG_TIMEOUT_MS;
   const timeoutMs = timeoutValue
@@ -269,17 +274,69 @@ async function retrieveKnowledge(query, history = [], search = searchKnowledge) 
     return { status: "oversized", results: [] };
   }
 
-  try {
-    const relevantHistory = isFollowUp(query) ? getRelevantHistory(history) : [];
-    const response = await search(query, relevantHistory);
-    const results = selectContextResults(response?.results);
-    return {
-      status: results.length ? "matched" : "empty",
-      results,
-    };
-  } catch (error) {
-    return { status: "unavailable", results: [], error };
+  const relevantHistory = isFollowUp(query) ? getRelevantHistory(history) : [];
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const response = await search(query, relevantHistory);
+      const results = selectContextResults(response?.results);
+      return {
+        status: results.length ? "matched" : "empty",
+        results,
+        attempts: attempt,
+      };
+    } catch (error) {
+      if (attempt < MAX_SEARCH_ATTEMPTS && isTransientRagError(error)) {
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        continue;
+      }
+      return { status: "unavailable", results: [], error, attempts: attempt };
+    }
   }
+}
+
+// Render's proxy can reset the connection or answer 502/503/504 while a sleeping free
+// instance spins up; one retry turns those into a normal answer. Timeouts are not retried
+// (the full deadline was already spent) and neither are auth or validation errors.
+const MAX_SEARCH_ATTEMPTS = 2;
+const RETRY_DELAY_MS = 1500;
+const TRANSIENT_STATUS_CODES = new Set([502, 503, 504]);
+
+function isTransientRagError(error) {
+  if (!(error instanceof RagUnavailableError)) {
+    return false;
+  }
+  return TRANSIENT_STATUS_CODES.has(error.statusCode) ||
+    error.message === "RAG request failed." ||
+    error.message === "RAG response failed.";
+}
+
+const WARM_UP_INTERVAL_MS = 5 * 60 * 1000;
+let lastWarmUpAt = 0;
+
+// Fire-and-forget GET /health so a sleeping Render instance starts booting while the
+// student is still typing. Throttled per process; never throws and never sends the secret.
+function warmUp(now = Date.now()) {
+  if (!isEnabled() || now - lastWarmUpAt < WARM_UP_INTERVAL_MS) {
+    return false;
+  }
+
+  let config;
+  try {
+    config = getRequestConfig("health");
+  } catch {
+    return false;
+  }
+
+  lastWarmUpAt = now;
+  const transport = config.endpoint.protocol === "https:" ? https : http;
+  const request = transport.get(config.endpoint, (response) => response.resume());
+  request.setTimeout(config.timeoutMs, () => request.destroy());
+  request.on("error", () => {});
+  return true;
+}
+
+function resetWarmUpForTests() {
+  lastWarmUpAt = 0;
 }
 
 function selectContextResults(results) {
@@ -467,9 +524,9 @@ Answer rules:
 4. If a passage is only a heading, write that heading as a covered subtopic with its [n]. Do not invent what the notes say about it, and do not repeat phrases like "notes list" on every line; say once that the notes mostly give headings if that is the case.
 5. Group related passages under broader numbered topics (for example, all tree passages under one "Trees" topic, all graph passages under one "Graphs" topic) instead of making one topic per passage.
 6. If the passages do not fully answer the question, clearly say what the notes contain and that the available notes do not establish the rest.
-7. Short explanations from general knowledge are allowed only inside one separate section titled "### General explanation (not verified from college notes)". Never put [n] markers in that section and never mix it into the notes sections.
+7. Short explanations from general knowledge are allowed only inside one separate section titled "### General explanation (not verified from college notes)". Never put [n] markers in that section and never mix it into the notes sections. In that section explain only the topics found in the passages; do not list other topics of the subject.
 8. Reply in the language of the question: a Hinglish question gets a natural Hinglish answer (Roman-script Hindi sentences with English technical terms, e.g. "Notes mein Trees ke andar ye subtopics hain"), including the General explanation section.
-9. Use Markdown headings, numbered bold topic titles and bullet points. Do not use tables; they do not render in this chat.
+9. Use Markdown headings, numbered bold topic titles and bullet points, with a blank line between sections. Use a table only when the passages compare several items across the same attributes, and then with a valid header and delimiter row.
 
 Format for questions about important topics, syllabus, units or revision:
 ### <Subject> — Notes mein covered topics
@@ -496,6 +553,8 @@ ${buildContext(results)}`;
 No usable college-document passages were available for this question.
 Do not invent or present NIT Raipur-specific policies, dates, fees, academic rules, placement information, admission requirements, or other institutional facts as verified.
 If asked for institution-specific information, clearly say the available college documents did not verify it.
+Never invent website addresses, email addresses, phone numbers, office names, course codes or people for NIT Raipur, and do not claim where a resource is located (for example a specific website section, link or portal page). You may suggest checking the official NIT Raipur website, the library, faculty or seniors in general terms.
+Do not describe what the college notes, syllabus or documents contain, and do not say what they "usually" cover.
 You may still explain general educational concepts usefully, but clearly separate general information from any NIT Raipur-specific claim.`;
   }
 
@@ -524,6 +583,9 @@ module.exports = {
   getTopK,
   getUnverifiedNotice,
   isHinglish,
+  isTransientRagError,
+  resetWarmUpForTests,
+  warmUp,
   normalizeCitationMarkers,
   stripModelSources,
   isCollegeRelated,

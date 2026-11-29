@@ -52,6 +52,7 @@ export {
 
 export {
   sendAIMessage,
+  warmUpAI,
 } from "./api/ai.api.js";
 
 export {

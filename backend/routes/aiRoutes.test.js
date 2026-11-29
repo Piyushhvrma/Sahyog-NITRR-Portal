@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const http = require("node:http");
 const https = require("node:https");
+const { PassThrough } = require("node:stream");
 const { after, before, beforeEach, test } = require("node:test");
 
 const express = require("express");
@@ -34,6 +35,7 @@ const DS_RESULTS = [
 let ragServer;
 let appServer;
 let ragRequests;
+let ragHealthChecks = 0;
 let ragReply;
 let groqRequests;
 let groqReply;
@@ -51,14 +53,11 @@ function stubGroq() {
     };
     request.end = () => {
       groqRequests.push(JSON.parse(body));
-      const response = new EventEmitter();
+      // A real stream, like http.IncomingMessage (supports setEncoding).
+      const response = new PassThrough();
       response.statusCode = 200;
       onResponse(response);
-      response.emit(
-        "data",
-        JSON.stringify({ choices: [{ message: { content: groqReply } }] })
-      );
-      response.emit("end");
+      response.end(JSON.stringify({ choices: [{ message: { content: groqReply } }] }));
     };
     return request;
   };
@@ -76,6 +75,12 @@ async function chat(message, history = []) {
 
 before(async () => {
   ragServer = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/health") {
+      ragHealthChecks += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
     let body = "";
     req.on("data", (chunk) => {
       body += chunk;
@@ -193,7 +198,7 @@ test("structured notes answer keeps every DS U4 passage aligned with its page", 
       result.text
     );
   });
-  assert.match(body.reply, /### General explanation \(not verified from college notes\)\n- BST: left subtree/);
+  assert.match(body.reply, /### General explanation \(not verified from college notes\)\n\n- BST: left subtree/);
   assert.match(body.reply, /Trees \[1\]\[2\]\[3\]\[4\]\[5\], Graphs \[6\]\[7\]/);
   assert.ok(!body.reply.includes("p. 12"), "model-written source list must be dropped");
 
@@ -222,7 +227,7 @@ test("grounded prompt forbids unsupported generic topics and asks for insufficie
   assert.match(systemPrompt, /LANGUAGE: The student's question is in Hinglish/);
   assert.equal(
     groqRequests[0].messages[1].content,
-    "Data Structures ke important topics batao\n\n(Hinglish mein jawab do.)"
+    "Data Structures ke important topics batao\n\n(Hinglish mein jawab do, Roman script mein.)"
   );
 });
 
@@ -284,6 +289,119 @@ test("RAG failure still answers but says the knowledge base was unreachable", as
 
 test("follow-up questions send college history to RAG", async () => {
   await chat("what about trees?", ["Data Structures ke important topics batao"]);
+
+  assert.equal(ragRequests.length, 1);
+  assert.deepEqual(ragRequests[0].body.history, ["Data Structures ke important topics batao"]);
+});
+
+test("warm-up route requires login and returns 204", async () => {
+  const base = `http://127.0.0.1:${appServer.address().port}/api/ai/warmup`;
+  const anonymous = await fetch(base, { method: "POST" });
+  assert.equal(anonymous.status, 401);
+
+  const token = jwt.sign({ user: { id: "student-1" } }, process.env.JWT_SECRET);
+  const authed = await fetch(base, { method: "POST", headers: { "x-auth-token": token } });
+  assert.equal(authed.status, 204);
+  for (let waited = 0; !ragHealthChecks && waited < 3000; waited += 20) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(ragHealthChecks, 1);
+  assert.equal(ragRequests.length, 0);
+});
+
+test("general answers are cleaned into readable Markdown with code and tables intact", async () => {
+  groqReply = [
+    "### Stack vs Queue",
+    "A stack is **LIFO** and a queue is **FIFO**.",
+    "| Structure | Order |",
+    "| Stack | LIFO |",
+    "| Queue | FIFO |",
+    "Example:",
+    "```python",
+    "stack = []",
+    "",
+    "",
+    "stack.append(1)",
+    "```",
+  ].join("\n");
+  const { body } = await chat("Explain recursion with stack vs queue in python");
+
+  assert.equal(ragRequests.length, 0);
+  assert.equal(
+    body.reply,
+    [
+      "### Stack vs Queue",
+      "",
+      "A stack is **LIFO** and a queue is **FIFO**.",
+      "",
+      "| Structure | Order |",
+      "| --- | --- |",
+      "| Stack | LIFO |",
+      "| Queue | FIFO |",
+      "",
+      "Example:",
+      "",
+      "```python",
+      "stack = []",
+      "",
+      "",
+      "stack.append(1)",
+      "```",
+    ].join("\n")
+  );
+  assert.match(groqRequests[0].messages[0].content, /GitHub-flavoured Markdown/);
+});
+
+test("Hinglish hint also applies when no college passages are found", async () => {
+  ragReply = () => ({
+    status: 200,
+    payload: { query: "q", rewritten_query: "q", count: 0, results: [] },
+  });
+  await chat("NIT Raipur hostel fee kitni hai?");
+
+  assert.equal(
+    groqRequests[0].messages[1].content,
+    "NIT Raipur hostel fee kitni hai?\n\n(Hinglish mein jawab do, Roman script mein.)"
+  );
+  assert.match(groqRequests[0].messages[0].content, /Never invent website addresses, email addresses/);
+  assert.match(groqRequests[0].messages[0].content, /Roman script \(not Devanagari\)/);
+});
+
+test("Groq replies with multi-byte characters split across packets are decoded intact", async () => {
+  const text = "Hashing ka matlab — हैश टेबल ✅";
+  const bytes = Buffer.from(
+    JSON.stringify({ choices: [{ message: { content: text } }] }),
+    "utf8"
+  );
+  const splitAt = bytes.indexOf(Buffer.from("ह", "utf8")) + 1; // inside a 3-byte character
+  const previous = https.request;
+  https.request = (_options, onResponse) => {
+    const request = new EventEmitter();
+    request.setTimeout = () => request;
+    request.destroy = (error) => request.emit("error", error);
+    request.write = () => {};
+    request.end = () => {
+      const response = new PassThrough();
+      response.statusCode = 200;
+      onResponse(response);
+      response.write(bytes.subarray(0, splitAt));
+      response.end(bytes.subarray(splitAt));
+    };
+    return request;
+  };
+  try {
+    const { body } = await chat("Tell me a joke");
+    assert.equal(body.reply, text);
+  } finally {
+    https.request = previous;
+  }
+});
+
+test("Hinglish follow-up sends only college history to RAG", async () => {
+  await chat("aur Graph Traversal ke baare mein notes kya kehte hain?", [
+    "How do I make pancakes?",
+    "Data Structures ke important topics batao",
+  ]);
 
   assert.equal(ragRequests.length, 1);
   assert.deepEqual(ragRequests[0].body.history, ["Data Structures ke important topics batao"]);

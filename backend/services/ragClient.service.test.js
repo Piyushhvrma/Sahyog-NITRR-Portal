@@ -165,7 +165,7 @@ test("grounded prompt carries passages and requires citations", () => {
   assert.ok(prompt.includes("### General explanation (not verified from college notes)"));
   assert.ok(prompt.includes("### Quick Revision"));
   assert.ok(prompt.includes("Never write document names, page numbers or a Sources/References list yourself"));
-  assert.ok(prompt.includes("Do not use tables"));
+  assert.ok(prompt.includes("Use a table only when the passages compare several items"));
   assert.ok(!prompt.includes("For general educational questions, give a useful general explanation"));
 });
 
@@ -509,4 +509,88 @@ test("enforces a total deadline while the server continues sending data", async 
     if (previous.nodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = previous.nodeEnv;
   }
+});
+
+test("retries once on transient RAG failures but not on timeouts or auth errors", async () => {
+  let calls = 0;
+  const flaky = async () => {
+    calls += 1;
+    if (calls === 1) {
+      throw new rag.RagUnavailableError("RAG service returned HTTP 502.", 502);
+    }
+    return { count: 1, results: [{ text: "Hashing", document_name: "DS U4.pdf", page_number: 9 }] };
+  };
+  const recovered = await rag.retrieveKnowledge("Data Structures", [], flaky);
+  assert.equal(recovered.status, "matched");
+  assert.equal(recovered.attempts, 2);
+
+  for (const error of [
+    new rag.RagUnavailableError("RAG request timed out."),
+    new rag.RagUnavailableError("RAG service returned HTTP 401.", 401),
+  ]) {
+    let attempts = 0;
+    const outcome = await rag.retrieveKnowledge("Data Structures", [], async () => {
+      attempts += 1;
+      throw error;
+    });
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(attempts, 1, error.message);
+  }
+
+  assert.equal(rag.isTransientRagError(new rag.RagUnavailableError("RAG request failed.")), true);
+  assert.equal(rag.isTransientRagError(new Error("RAG request failed.")), false);
+});
+
+test("warm-up pings /health without the secret and is throttled", async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, secret: req.headers["x-rag-secret"] });
+    res.end("{}");
+  });
+  const previous = {
+    enabled: process.env.RAG_ENABLED,
+    url: process.env.RAG_SERVICE_URL,
+    secret: process.env.RAG_SERVICE_SECRET,
+  };
+  try {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    process.env.RAG_ENABLED = "true";
+    process.env.RAG_SERVICE_URL = `http://127.0.0.1:${server.address().port}`;
+    process.env.RAG_SERVICE_SECRET = "test-only-secret";
+    rag.resetWarmUpForTests();
+
+    assert.equal(rag.warmUp(1_000_000), true);
+    assert.equal(rag.warmUp(1_000_000 + 60_000), false);
+    for (let waited = 0; !seen.length && waited < 3000; waited += 20) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(seen, [{ method: "GET", url: "/health", secret: undefined }]);
+
+    process.env.RAG_ENABLED = "false";
+    rag.resetWarmUpForTests();
+    assert.equal(rag.warmUp(), false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    for (const [key, name] of [["enabled", "RAG_ENABLED"], ["url", "RAG_SERVICE_URL"], ["secret", "RAG_SERVICE_SECRET"]]) {
+      if (previous[key] === undefined) delete process.env[name];
+      else process.env[name] = previous[key];
+    }
+  }
+});
+
+test("detects Hinglish follow-ups only when the earlier question was about college", () => {
+  const collegeHistory = ["Data Structures ke important topics batao"];
+  for (const query of [
+    "aur Graph Traversal ke baare mein notes kya kehte hain?",
+    "iske examples do",
+    "usme kya hai",
+  ]) {
+    assert.equal(rag.isFollowUp(query), true, query);
+    assert.equal(rag.isCollegeRelatedWithHistory(query, collegeHistory), true, query);
+  }
+  assert.equal(rag.isCollegeRelatedWithHistory("iske examples do", ["How do I make pancakes?"]), false);
+  assert.equal(rag.isCollegeRelatedWithHistory("to be honest I am tired", collegeHistory), false);
+  assert.equal(rag.isCollegeRelatedWithHistory("Hello, how are you?", collegeHistory), false);
+  assert.equal(rag.isCollegeRelated("DS U4 notes"), true);
 });

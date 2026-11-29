@@ -3,6 +3,7 @@ const https = require("https");
 
 const jwtAuth = require("../middleware/jwtAuth");
 const rag = require("../services/ragClient.service");
+const { formatMarkdown } = require("../services/markdownFormat.service");
 
 const {
   aiLimiter,
@@ -11,6 +12,7 @@ const {
 const router = express.Router();
 
 const MAX_MESSAGE_LENGTH = 2000;
+const HINGLISH_HINT = "(Hinglish mein jawab do, Roman script mein.)";
 const MAX_RESPONSE_SIZE = 1024 * 1024;
 const GROQ_TIMEOUT_MS = 25 * 1000;
 
@@ -25,6 +27,17 @@ Your role:
 - Do not diagnose medical or mental-health conditions.
 - If a student appears to be in immediate danger or describes self-harm, suicide, violence, abuse or a medical emergency, encourage them to contact local emergency services, trusted faculty, family, campus authorities or qualified professionals immediately.
 - Do not ask for passwords, banking information, OTPs or unnecessary sensitive personal data.
+- Reply in the language of the student's message: English gets English, Hinglish gets natural Hinglish written in Roman script (not Devanagari).
+
+Answer formatting (the chat renders GitHub-flavoured Markdown):
+- Match length to the question. Greetings and small talk get one or two friendly sentences with no headings.
+- For longer answers, start with a one or two sentence summary, then use "###" section headings only where they help. Never put a heading and its paragraph on the same line.
+- Keep paragraphs to two to four sentences and leave a blank line between paragraphs, headings, lists, tables and code blocks. Do not put every sentence on its own line.
+- Use "-" bullet lists for unordered points and "1." numbered lists for ordered steps.
+- Use **bold** sparingly for key terms, definitions and the final takeaway, not whole sentences.
+- Use \`inline code\` for code identifiers, functions, commands, variables and filenames.
+- Put code in fenced blocks with the language name, for example \`\`\`python, and keep code lines inside the fence.
+- Use a table only when comparing several items across the same attributes. A table must have a header row, a delimiter row such as "| --- | --- |" with the same number of columns, and one row per line. Never use a table for a simple list.
 `;
 
 const requestGroq = (postData) => {
@@ -50,6 +63,9 @@ const requestGroq = (postData) => {
       },
 
       (response) => {
+        // Decode as one UTF-8 stream; appending raw chunks corrupted multi-byte characters
+        // (Hindi text, en dashes, emoji) that were split across network packets.
+        response.setEncoding("utf8");
         let responseBody = "";
         let responseSize = 0;
 
@@ -127,6 +143,13 @@ const requestGroq = (postData) => {
     request.end();
   });
 };
+
+// Called when the AI Buddy page opens so a sleeping RAG instance boots before the first
+// college question. It only pings the public /health endpoint and is throttled in the service.
+router.post("/warmup", jwtAuth, (_req, res) => {
+  rag.warmUp();
+  return res.status(204).end();
+});
 
 router.post(
   "/chat",
@@ -210,6 +233,7 @@ router.post(
             {
               message: ragOutcome.error?.message || "Unknown RAG failure.",
               statusCode: ragOutcome.error?.statusCode || null,
+              attempts: ragOutcome.attempts || null,
               userId: req.user?.id || null,
             }
           );
@@ -238,11 +262,10 @@ router.post(
           {
             role: "user",
             // gpt-oss follows the user turn more reliably than the system prompt for
-            // answer language, so restate it for grounded Hinglish questions.
-            content:
-              contextResults.length && rag.isHinglish(message)
-                ? `${message}\n\n(Hinglish mein jawab do.)`
-                : message,
+            // answer language; without this it answered Hinglish in English or Devanagari.
+            content: rag.isHinglish(message)
+              ? `${message}\n\n${HINGLISH_HINT}`
+              : message,
           },
         ],
 
@@ -278,9 +301,10 @@ router.post(
       const unverifiedNotice = rag.isEnabled()
         ? rag.getUnverifiedNotice(ragOutcome.status)
         : null;
+      const formattedReply = formatMarkdown(reply.trim());
       let finalReply = contextResults.length
-        ? rag.appendCitations(reply.trim(), contextResults)
-        : reply.trim();
+        ? rag.appendCitations(formattedReply, contextResults)
+        : formattedReply;
       if (unverifiedNotice) {
         finalReply = `${unverifiedNotice}\n\n${finalReply}`;
       }

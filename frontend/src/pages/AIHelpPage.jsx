@@ -1,6 +1,21 @@
 import React, { useState, useRef, useEffect } from "react";
 import ReactMarkdown from "react-markdown";
-import { sendAIMessage } from "../api";
+import remarkGfm from "remark-gfm";
+import { sendAIMessage, warmUpAI } from "../api";
+
+// GFM adds tables, task lists and strikethrough. Raw HTML stays disabled (no rehype-raw),
+// and react-markdown's default URL sanitizer still blocks javascript: links.
+const MARKDOWN_PLUGINS = [remarkGfm];
+const MARKDOWN_COMPONENTS = {
+  a: ({ node: _node, ...props }) => (
+    <a {...props} target="_blank" rel="noopener noreferrer" />
+  ),
+  table: ({ node: _node, ...props }) => (
+    <div className="ai-md-table-wrap">
+      <table {...props} />
+    </div>
+  ),
+};
 
 const AIHelpPage = () => {
   const [chat, setChat] = useState(() => {
@@ -23,6 +38,10 @@ const AIHelpPage = () => {
   useEffect(() => {
     localStorage.setItem("sahyog_ai_chat", JSON.stringify(chat));
   }, [chat]);
+
+  useEffect(() => {
+    warmUpAI().catch(() => {});
+  }, []);
 
   const sendMessage = async () => {
     if (!message.trim()) return;
@@ -106,8 +125,13 @@ const AIHelpPage = () => {
                   {msg.sender === "user" ? "👤" : "🤖"}
                 </div>
 
-                <div className="ai-msg-bubble">
-                  <ReactMarkdown>{msg.text}</ReactMarkdown>
+                <div className="ai-msg-bubble ai-markdown">
+                  <ReactMarkdown
+                    remarkPlugins={MARKDOWN_PLUGINS}
+                    components={MARKDOWN_COMPONENTS}
+                  >
+                    {msg.text}
+                  </ReactMarkdown>
                 </div>
               </div>
             ))
