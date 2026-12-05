@@ -16,6 +16,10 @@ process.env.RAG_SERVICE_SECRET = "test-rag-secret";
 process.env.RAG_TIMEOUT_MS = "2000";
 
 const aiRoutes = require("./aiRoutes");
+const { aiLimiter } = require("../middleware/rateLimiters");
+
+const LOCATION_HINT =
+  "(Do not suggest where to find or get college papers, notes or other resources: no websites, portals, Moodle/Canvas, drives or groups, libraries, offices, departments, professors or seniors, unless a provided college passage explicitly states it.)";
 
 const DS_RESULTS = [
   { page: 1, text: "Hashing: value stores at next free slot." },
@@ -39,6 +43,8 @@ let ragHealthChecks = 0;
 let ragReply;
 let groqRequests;
 let groqReply;
+// Optional per-call override: (callIndex) => ({ status, body }). Default: groqReply, finish "stop".
+let groqResponder;
 const originalHttpsRequest = https.request;
 
 function stubGroq() {
@@ -54,10 +60,13 @@ function stubGroq() {
     request.end = () => {
       groqRequests.push(JSON.parse(body));
       // A real stream, like http.IncomingMessage (supports setEncoding).
+      const { status = 200, body: payload } = groqResponder
+        ? groqResponder(groqRequests.length - 1)
+        : { body: { choices: [{ message: { content: groqReply }, finish_reason: "stop" }] } };
       const response = new PassThrough();
-      response.statusCode = 200;
+      response.statusCode = status;
       onResponse(response);
-      response.end(JSON.stringify({ choices: [{ message: { content: groqReply } }] }));
+      response.end(JSON.stringify(payload));
     };
     return request;
   };
@@ -110,8 +119,14 @@ after(async () => {
 });
 
 beforeEach(() => {
+  // The suite sends more chat requests than the real per-IP AI limit (30 per 10 minutes);
+  // reset the local test client's counter so each test starts fresh. The limiter is unchanged.
+  for (const key of ["127.0.0.1", "::ffff:127.0.0.1", "::1"]) {
+    aiLimiter.resetKey(key);
+  }
   ragRequests = [];
   groqRequests = [];
+  groqResponder = null;
   ragReply = () => ({
     status: 200,
     payload: { query: "q", rewritten_query: "q", count: DS_RESULTS.length, results: DS_RESULTS },
@@ -227,15 +242,77 @@ test("grounded prompt forbids unsupported generic topics and asks for insufficie
   assert.match(systemPrompt, /LANGUAGE: The student's question is in Hinglish/);
   assert.equal(
     groqRequests[0].messages[1].content,
-    "Data Structures ke important topics batao\n\n(Hinglish mein jawab do, Roman script mein.)"
+    `Data Structures ke important topics batao\n\n${LOCATION_HINT}\n(Hinglish mein jawab do, Roman script mein.)`
   );
 });
 
-test("English college questions get no Hinglish language hint", async () => {
+test("English college questions get English language rules and no Hinglish hint", async () => {
   await chat("Data Structures important topics");
 
-  assert.doesNotMatch(groqRequests[0].messages[0].content, /LANGUAGE:/);
-  assert.equal(groqRequests[0].messages[1].content, "Data Structures important topics");
+  const systemPrompt = groqRequests[0].messages[0].content;
+  assert.match(systemPrompt, /LANGUAGE: The student's question is in English\. Write the whole answer/);
+  assert.match(systemPrompt, /### <Subject> — Topics covered in the notes/);
+  assert.doesNotMatch(systemPrompt, /LANGUAGE: The student's question is in Hinglish/);
+  assert.doesNotMatch(systemPrompt, /Notes mein|ke andar/);
+  assert.equal(groqRequests[0].messages[1].content, `Data Structures important topics\n\n${LOCATION_HINT}`);
+});
+
+test("Hinglish college questions keep the Hinglish heading and language rule", async () => {
+  await chat("Data Structures ke important topics batao");
+
+  const systemPrompt = groqRequests[0].messages[0].content;
+  assert.match(systemPrompt, /### <Subject> — Notes mein covered topics/);
+  assert.doesNotMatch(systemPrompt, /Topics covered in the notes|LANGUAGE: The student's question is in English/);
+});
+
+test("fallback answers are told not to invent where college resources are located", async () => {
+  for (const [label, reply] of [
+    ["unavailable", () => ({ status: 503, payload: { detail: "down" } })],
+    ["empty", () => ({ status: 200, payload: { query: "q", rewritten_query: "q", count: 0, results: [] } })],
+  ]) {
+    groqRequests = [];
+    ragReply = reply;
+    groqReply = "General study advice.";
+    const { status, body } = await chat("Mining 5th sem Rock Mechanics end sem PYQ");
+
+    const systemPrompt = groqRequests[0].messages[0].content;
+    assert.equal(status, 200, label);
+    assert.match(systemPrompt, /Never say or suggest where a college document, past paper, notes, syllabus or other resource can be found/, label);
+    assert.match(systemPrompt, /Moodle, Canvas or Google Classroom/, label);
+    assert.doesNotMatch(systemPrompt, /You may suggest checking the official NIT Raipur website/, label);
+    assert.match(body.reply, /^_.*not verified from NIT Raipur sources/, label);
+    assert.doesNotMatch(body.reply, /\*\*Sources\*\*/, label);
+    assert.equal(
+      groqRequests[0].messages[1].content,
+      `Mining 5th sem Rock Mechanics end sem PYQ\n\n${LOCATION_HINT}`,
+      label
+    );
+  }
+});
+
+test("college questions with passages also get the location hint; general chat does not", async () => {
+  groqReply = "The approved college documents do not cover this.";
+  const { body } = await chat("Where can I find quantum chromodynamics end sem papers?");
+  assert.equal(ragRequests.length, 1);
+  assert.equal(
+    groqRequests[0].messages[1].content,
+    `Where can I find quantum chromodynamics end sem papers?\n\n${LOCATION_HINT}`
+  );
+  assert.match(groqRequests[0].messages[0].content, /only if a passage explicitly states that location/);
+  assert.match(body.reply, /^_The approved Sahyog college documents did not directly cover this/);
+
+  groqRequests = [];
+  await chat("Where can I learn Python online?");
+  assert.equal(groqRequests[0].messages[1].content, "Where can I learn Python online?");
+});
+
+test("general chat is not restricted by the college location rules", async () => {
+  groqReply = "Try the official Python tutorial.";
+  const { body } = await chat("Where can I learn Python online?");
+
+  assert.equal(ragRequests.length, 0);
+  assert.doesNotMatch(groqRequests[0].messages[0].content, /Never say or suggest where a college document/);
+  assert.equal(body.reply, "Try the official Python tutorial.");
 });
 
 test("uncited passages are not listed as sources", async () => {
@@ -361,7 +438,7 @@ test("Hinglish hint also applies when no college passages are found", async () =
 
   assert.equal(
     groqRequests[0].messages[1].content,
-    "NIT Raipur hostel fee kitni hai?\n\n(Hinglish mein jawab do, Roman script mein.)"
+    `NIT Raipur hostel fee kitni hai?\n\n${LOCATION_HINT}\n(Hinglish mein jawab do, Roman script mein.)`
   );
   assert.match(groqRequests[0].messages[0].content, /Never invent website addresses, email addresses/);
   assert.match(groqRequests[0].messages[0].content, /Roman script \(not Devanagari\)/);
@@ -405,4 +482,221 @@ test("Hinglish follow-up sends only college history to RAG", async () => {
 
   assert.equal(ragRequests.length, 1);
   assert.deepEqual(ragRequests[0].body.history, ["Data Structures ke important topics batao"]);
+});
+
+test("matched passages that the answer does not cite are labelled as unverified", async () => {
+  groqReply = "The approved college documents do not cover quantum chromodynamics.";
+  const { body } = await chat("Data Structures and quantum chromodynamics");
+
+  assert.equal(ragRequests.length, 1);
+  assert.match(body.reply, /^_The approved Sahyog college documents did not directly cover this/);
+  assert.doesNotMatch(body.reply, /\*\*Sources\*\*/);
+});
+
+test("PYQ query cites the retrieved paper with its folder and page", async () => {
+  ragReply = () => ({
+    status: 200,
+    payload: {
+      query: "q",
+      rewritten_query: "q",
+      count: 1,
+      results: [{
+        chunk_id: "c1",
+        text: "Q3 Explain the triaxial compression test of rock. [10]",
+        document_id: "d1",
+        document_name: "Rock Mechanics endsem.pdf",
+        page_number: 1,
+        source_url: null,
+        score: 0.03,
+        metadata: { source_path: "Older Materials/Mining/5th Sem/Question Papers/End Sem/Rock Mechanics endsem.pdf" },
+      }],
+    },
+  });
+  groqReply = "### Rock Mechanics PYQs\n\n- Explain the triaxial compression test of rock (10 marks) [1]";
+  const { body } = await chat("Rock Mechanics PYQ");
+
+  assert.match(ragRequests[0].body.query, /Rock Mechanics PYQ/);
+  assert.ok(body.reply.includes(
+    "- [1] Rock Mechanics endsem\\.pdf, p. 1 (Mining / 5th Sem / Question Papers / End Sem)"
+  ));
+  assert.doesNotMatch(body.reply, /not verified/);
+});
+
+// ---- Groq completeness: reasoning effort, finish_reason, empty and malformed replies ----
+
+const groqChoice = (content, finishReason) => ({
+  body: { choices: [{ message: { content }, finish_reason: finishReason }] },
+});
+const FAILED_REPLY = { success: false, reply: "I could not generate a response right now. Please try again." };
+
+test("a complete answer (finish_reason stop) is returned once with low reasoning effort", async () => {
+  groqResponder = () => groqChoice("Graph traversal is covered [2].", "stop");
+  const { status, body } = await chat("Data Structures important topics");
+
+  assert.equal(status, 200);
+  assert.deepEqual(Object.keys(body).sort(), ["reply", "success"]);
+  assert.equal(body.success, true);
+  assert.equal(groqRequests.length, 1);
+  assert.equal(groqRequests[0].reasoning_effort, "low");
+  assert.equal(groqRequests[0].model, "openai/gpt-oss-120b");
+  assert.equal(groqRequests[0].max_tokens, 1600);
+  assert.ok(body.reply.startsWith("Graph traversal is covered [2]."));
+  assert.ok(body.reply.endsWith("- [2] DS U4\\.pdf, p. 8"));
+});
+
+test("a cut-off answer (finish_reason length) is retried once with a larger budget", async () => {
+  groqResponder = (call) => call === 0
+    ? groqChoice("Graph traversal is cov", "length")
+    : groqChoice("Graph traversal is covered [2].", "stop");
+  const { status, body } = await chat("Data Structures important topics");
+
+  assert.equal(status, 200);
+  assert.equal(groqRequests.length, 2);
+  assert.equal(groqRequests[1].max_tokens, 3200);
+  assert.equal(groqRequests[1].reasoning_effort, "low");
+  assert.deepEqual(groqRequests[1].messages, groqRequests[0].messages, "the retry asks the same question");
+  assert.doesNotMatch(body.reply, /is cov\b/, "the cut-off text is never returned");
+  assert.ok(body.reply.includes("- [2] DS U4\\.pdf, p. 8"));
+});
+
+test("an answer that is still cut off after the retry becomes a controlled error", async () => {
+  groqResponder = () => groqChoice("Here is a partial ans", "length");
+  const { status, body } = await chat("What is the capital of France?");
+
+  assert.equal(status, 502);
+  assert.deepEqual(body, FAILED_REPLY);
+  assert.equal(groqRequests.length, 2);
+  assert.deepEqual(groqRequests.map((request) => request.max_tokens), [800, 1600]);
+});
+
+test("empty, missing and malformed Groq replies are retried once, then fail cleanly", async () => {
+  for (const [label, payload] of [
+    ["empty content", groqChoice("", "stop")],
+    ["whitespace content", groqChoice("  \n ", "stop")],
+    ["empty with length", groqChoice("", "length")],
+    ["no choices", { body: { choices: [] } }],
+    ["no message", { body: { choices: [{ finish_reason: "stop" }] } }],
+    ["non-string content", groqChoice({ text: "x" }, "stop")],
+    ["unknown finish reason", groqChoice("Partial", "content_filter")],
+    ["empty object", { body: {} }],
+  ]) {
+    groqRequests = [];
+    groqResponder = () => payload;
+    const { status, body } = await chat("What is the capital of France?");
+
+    assert.equal(status, 502, label);
+    assert.deepEqual(body, FAILED_REPLY, label);
+    assert.equal(groqRequests.length, 2, label);
+  }
+});
+
+test("a malformed first reply followed by a complete one succeeds", async () => {
+  groqResponder = (call) => call === 0 ? { body: { choices: [] } } : groqChoice("Paris.", "stop");
+  const { status, body } = await chat("What is the capital of France?");
+
+  assert.equal(status, 200);
+  assert.deepEqual(body, { success: true, reply: "Paris." });
+});
+
+test("a rate limit on the retry still returns the existing busy message", async () => {
+  groqResponder = (call) => call === 0
+    ? groqChoice("Partial", "length")
+    : { status: 429, body: { error: { code: "rate_limit_exceeded" } } };
+  const { status, body } = await chat("What is the capital of France?");
+
+  assert.equal(status, 503);
+  assert.deepEqual(body, {
+    success: false,
+    reply: "The AI assistant is currently busy. Please try again shortly.",
+  });
+});
+
+test("complete answers keep grounding, language, notices and routing in every chat mode", async () => {
+  const cases = [
+    {
+      label: "English college answer with citations",
+      message: "What do the uploaded Data Structures documents say about binary trees?",
+      reply: "### Data Structures — Topics covered in the notes\n\n- Binary Tree [3]",
+      check: (body, groq) => {
+        assert.match(groq.messages[0].content, /LANGUAGE: The student's question is in English/);
+        assert.ok(body.reply.endsWith("**Sources**\n\n- [3] DS U4\\.pdf, p. 11"));
+        assert.doesNotMatch(body.reply, /not verified/);
+      },
+    },
+    {
+      label: "Hinglish college answer with citations",
+      message: "Data Structures ke important topics batao",
+      reply: "### Data Structures — Notes mein covered topics\n\n- Hashing [1] aur Graph Traversal [2]",
+      check: (body, groq) => {
+        assert.match(groq.messages[0].content, /LANGUAGE: The student's question is in Hinglish/);
+        assert.match(groq.messages[1].content, /\(Hinglish mein jawab do, Roman script mein\.\)$/);
+        assert.ok(body.reply.includes("- [1] DS U4\\.pdf, p. 1\n- [2] DS U4\\.pdf, p. 8"));
+      },
+    },
+    {
+      label: "mixed college + general answer",
+      message: "Which Data Structures PYQs asked about hashing, and how is hashing used in real software?",
+      reply: "### Hashing — PYQ questions\n\n- Value stores at next free slot [1]\n\n### General explanation (not verified from college notes)\n\n- Hash tables power caches and databases.",
+      check: (body) => {
+        assert.match(body.reply, /### General explanation \(not verified from college notes\)\n\n- Hash tables power caches/);
+        assert.ok(body.reply.endsWith("**Sources**\n\n- [1] DS U4\\.pdf, p. 1"));
+        const generalSection = body.reply.split("### General explanation")[1].split("**Sources**")[0];
+        assert.doesNotMatch(generalSection, /\[\d\]/, "no citation markers in the general section");
+      },
+    },
+    {
+      label: "no-match fallback",
+      message: "Quantum chromodynamics end sem PYQ",
+      rag: () => ({ status: 200, payload: { query: "q", rewritten_query: "q", count: 0, results: [] } }),
+      reply: "General QCD study tips.",
+      check: (body) => {
+        assert.match(body.reply, /^_I could not find this in the approved Sahyog college documents/);
+        assert.doesNotMatch(body.reply, /\*\*Sources\*\*/);
+      },
+    },
+    {
+      label: "RAG-unreachable fallback",
+      message: "Mining 5th sem Rock Mechanics end sem PYQ",
+      rag: () => ({ status: 503, payload: { detail: "down" } }),
+      reply: "General Rock Mechanics study tips.",
+      check: (body) => {
+        assert.match(body.reply, /^_The Sahyog college knowledge base could not be reached/);
+        assert.doesNotMatch(body.reply, /\*\*Sources\*\*/);
+      },
+    },
+    {
+      label: "general chat",
+      message: "What is the capital of France?",
+      reply: "Paris.",
+      check: (body, groq) => {
+        assert.equal(body.reply, "Paris.");
+        assert.equal(groq.messages[1].content, "What is the capital of France?");
+        assert.equal(groq.max_tokens, 800);
+      },
+      noRag: true,
+    },
+  ];
+
+  for (const { label, message, reply, rag: ragResponse, check, noRag } of cases) {
+    ragRequests = [];
+    groqRequests = [];
+    if (ragResponse) {
+      ragReply = ragResponse;
+    } else {
+      ragReply = () => ({
+        status: 200,
+        payload: { query: "q", rewritten_query: "q", count: DS_RESULTS.length, results: DS_RESULTS },
+      });
+    }
+    groqResponder = () => groqChoice(reply, "stop");
+    const { status, body } = await chat(message);
+
+    assert.equal(status, 200, label);
+    assert.deepEqual(Object.keys(body).sort(), ["reply", "success"], label);
+    assert.equal(body.success, true, label);
+    assert.equal(groqRequests.length, 1, label);
+    assert.equal(groqRequests[0].reasoning_effort, "low", label);
+    assert.equal(ragRequests.length, noRag ? 0 : ragResponse?.().status === 503 ? 2 : 1, label);
+    check(body, groqRequests[0]);
+  }
 });

@@ -13,8 +13,36 @@ const router = express.Router();
 
 const MAX_MESSAGE_LENGTH = 2000;
 const HINGLISH_HINT = "(Hinglish mein jawab do, Roman script mein.)";
+// College questions: the system-prompt rule alone did not stop gpt-oss from suggesting libraries,
+// portals, Moodle or seniors as places to get papers (with no passages, or in the General
+// explanation when passages did not cover the question), so it is repeated in the user turn, which
+// the model follows more reliably (as with HINGLISH_HINT). General chat is not affected.
+const NO_LOCATION_HINT =
+  "(Do not suggest where to find or get college papers, notes or other resources: no websites, portals, Moodle/Canvas, drives or groups, libraries, offices, departments, professors or seniors, unless a provided college passage explicitly states it.)";
+const COLLEGE_RAG_STATUSES = new Set(["matched", "empty", "oversized", "unavailable"]);
 const MAX_RESPONSE_SIZE = 1024 * 1024;
 const GROQ_TIMEOUT_MS = 25 * 1000;
+// Supported by Groq for openai/gpt-oss-120b ("low" | "medium" | "high"; default "medium").
+const REASONING_EFFORT = "low";
+// The single retry after an incomplete answer gets twice the budget (at most 3,200 tokens,
+// far below the model's 65,536-token completion limit).
+const RETRY_TOKEN_FACTOR = 2;
+
+// A usable answer has text and was not cut off. "length" means max_tokens ran out; a missing
+// finish_reason is accepted only when there is text, other reasons (content_filter, tool_calls)
+// are not a normal chat answer.
+function readCompletion(groqResponse) {
+  const choice = groqResponse?.choices?.[0];
+  const content = choice?.message?.content;
+  const reply = typeof content === "string" ? content.trim() : "";
+  const finishReason =
+    typeof choice?.finish_reason === "string" ? choice.finish_reason : null;
+  return {
+    reply,
+    finishReason,
+    complete: Boolean(reply) && (finishReason === null || finishReason === "stop"),
+  };
+}
 
 const SYSTEM_PROMPT = `
 You are SAHYOG AI Assistant for students of NIT Raipur.
@@ -144,6 +172,14 @@ const requestGroq = (postData) => {
   });
 };
 
+function userTurn(message, ragStatus) {
+  const hints = [
+    COLLEGE_RAG_STATUSES.has(ragStatus) ? NO_LOCATION_HINT : null,
+    rag.isHinglish(message) ? HINGLISH_HINT : null,
+  ].filter(Boolean);
+  return hints.length ? `${message}\n\n${hints.join("\n")}` : message;
+}
+
 // Called when the AI Buddy page opens so a sleeping RAG instance boots before the first
 // college question. It only pings the public /health endpoint and is throttled in the service.
 router.post("/warmup", jwtAuth, (_req, res) => {
@@ -249,7 +285,7 @@ router.post(
         message
       );
 
-      const postData = JSON.stringify({
+      const requestBody = {
         model:
           "openai/gpt-oss-120b",
 
@@ -263,9 +299,7 @@ router.post(
             role: "user",
             // gpt-oss follows the user turn more reliably than the system prompt for
             // answer language; without this it answered Hinglish in English or Devanagari.
-            content: rag.isHinglish(message)
-              ? `${message}\n\n${HINGLISH_HINT}`
-              : message,
+            content: userTurn(message, ragOutcome.status),
           },
         ],
 
@@ -273,21 +307,41 @@ router.post(
         temperature: contextResults.length ? 0.2 : 0.7,
         // Structured notes answers need more room than general chat replies.
         max_tokens: contextResults.length ? 1600 : 800,
-      });
+        // gpt-oss reasoning tokens are counted in max_tokens; at the default (medium) effort
+        // they used 800-1,000 of the 1,600 tokens and cut answers off, sometimes to nothing.
+        reasoning_effort: REASONING_EFFORT,
+      };
 
-      const groqResponse =
-        await requestGroq(postData);
+      let completion = readCompletion(
+        await requestGroq(JSON.stringify(requestBody))
+      );
 
-      const reply =
-        groqResponse?.choices?.[0]
-          ?.message?.content;
+      // An empty or cut-off answer is never returned as a success. Retrying a chat completion
+      // has no side effects, so one retry with a larger (still bounded) budget is safe.
+      if (!completion.complete) {
+        console.error("Groq returned an incomplete response; retrying once.", {
+          finishReason: completion.finishReason,
+          empty: !completion.reply,
+          userId: req.user?.id || null,
+        });
+        completion = readCompletion(
+          await requestGroq(JSON.stringify({
+            ...requestBody,
+            max_tokens: requestBody.max_tokens * RETRY_TOKEN_FACTOR,
+          }))
+        );
+      }
 
-      if (
-        typeof reply !== "string" ||
-        !reply.trim()
-      ) {
+      const reply = completion.reply;
+
+      if (!completion.complete) {
         console.error(
-          "Groq returned an unexpected response structure."
+          "Groq returned an incomplete or unexpected response after one retry.",
+          {
+            finishReason: completion.finishReason,
+            empty: !reply,
+            userId: req.user?.id || null,
+          }
         );
 
         return res.status(502).json({
@@ -298,13 +352,18 @@ router.post(
         });
       }
 
-      const unverifiedNotice = rag.isEnabled()
-        ? rag.getUnverifiedNotice(ragOutcome.status)
-        : null;
       const formattedReply = formatMarkdown(reply.trim());
       let finalReply = contextResults.length
         ? rag.appendCitations(formattedReply, contextResults)
         : formattedReply;
+      // A grounded answer always ends with the validated Sources list; if the model cited no
+      // retrieved passage, the reply must not look like verified college information.
+      const citedSources = /\*\*Sources\*\*/.test(finalReply);
+      const unverifiedNotice = rag.isEnabled()
+        ? rag.getUnverifiedNotice(
+          contextResults.length && !citedSources ? "uncited" : ragOutcome.status
+        )
+        : null;
       if (unverifiedNotice) {
         finalReply = `${unverifiedNotice}\n\n${finalReply}`;
       }
@@ -313,7 +372,7 @@ router.post(
         console.info("[RAG] College chat outcome.", {
           status: ragOutcome.status,
           passages: contextResults.length,
-          cited: /\*\*Sources\*\*/.test(finalReply),
+          cited: citedSources,
           userId: req.user?.id || null,
         });
       }

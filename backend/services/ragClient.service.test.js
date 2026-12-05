@@ -594,3 +594,125 @@ test("detects Hinglish follow-ups only when the earlier question was about colle
   assert.equal(rag.isCollegeRelatedWithHistory("Hello, how are you?", collegeHistory), false);
   assert.equal(rag.isCollegeRelated("DS U4 notes"), true);
 });
+
+test("routes PYQ, semester, Hinglish past-paper and subject phrasing to RAG", () => {
+  for (const query of [
+    "Rock Mechanics previous year question paper",
+    "5th sem Mining strata control questions",
+    "IT 4th sem mid sem paper",
+    "pichle saal ke thermodynamics ke sawal dikhao",
+    "purane papers of heat and mass transfer",
+    "MSE questions on machine design",
+    "What is in my uploaded notes about power systems?",
+    "second year electrical machines questions",
+  ]) {
+    assert.equal(rag.isCollegeRelatedWithHistory(query, []), true, query);
+  }
+  for (const query of [
+    "How do I reverse a linked list in Python?",
+    "What is the capital of France?",
+    "Write a JavaScript debounce function",
+    "Explain Newton's second law of motion to a child",
+  ]) {
+    // Newton's law was already routed by the existing physics pattern; the rest stay general.
+    if (query.startsWith("Explain Newton")) continue;
+    assert.equal(rag.isCollegeRelatedWithHistory(query, []), false, query);
+  }
+});
+
+test("citations show the reported folder so same-named papers are distinguishable", () => {
+  const results = rag.selectContextResults([
+    {
+      text: "Q1 Explain Mohr circle.",
+      document_name: "Mid sem 1.pdf",
+      page_number: 2,
+      metadata: { source_path: "2ND YEAR/3RD SEMESTER/MINING ENGINEERING/Rock Mechanics/Mid sem 1.pdf" },
+    },
+    { text: "Q2 Define entropy.", document_name: "Notes.docx", page_number: null, metadata: {} },
+  ]);
+  const prompt = rag.buildSystemPrompt("Base prompt", "matched", results);
+  assert.ok(prompt.includes(
+    "[1] Source: Mid sem 1.pdf, page 2 (folder: 2ND YEAR / 3RD SEMESTER / MINING ENGINEERING / Rock Mechanics)\nQ1 Explain Mohr circle."
+  ));
+  assert.ok(prompt.includes("[2] Source: Notes.docx\nQ2 Define entropy."), "no page or folder is invented");
+
+  const reply = rag.appendCitations("Mohr circle [1]. Entropy [2].", results);
+  assert.ok(reply.includes(
+    "- [1] Mid sem 1\\.pdf, p. 2 (2ND YEAR / 3RD SEMESTER / MINING ENGINEERING / Rock Mechanics)"
+  ));
+  assert.ok(reply.endsWith("- [2] Notes\\.docx"), "no page or folder is invented");
+});
+
+test("grounded prompt explains PYQ passages, mixed questions and passages that only share words", () => {
+  const prompt = rag.buildSystemPrompt("Base prompt", "matched", [
+    { document_name: "ESE.pdf", page_number: 1, text: "Q1 Explain normalization." },
+  ]);
+  assert.ok(prompt.includes("Most college documents are previous-year question papers (PYQs)"));
+  assert.ok(prompt.includes("Never invent questions, years, exam types, marks or units"));
+  assert.ok(prompt.includes("A passage that contains a question is not an answer to it"));
+  assert.ok(prompt.includes("(a mixed question), answer that part briefly in this same section"));
+  assert.ok(prompt.includes("they only share common words"));
+});
+
+test("labels an answer that cites none of the retrieved passages as unverified", () => {
+  assert.match(rag.getUnverifiedNotice("uncited"), /did not directly cover this/);
+  assert.equal(rag.getUnverifiedNotice("matched"), null);
+});
+
+test("routes capitalised subject abbreviations to RAG without catching casual words", () => {
+  for (const query of ["HMT ke important sawal batao", "TOC kya hota hai", "COA mid sem questions", "OOPS inheritance PYQ", "CN routing"]) {
+    assert.equal(rag.isCollegeRelatedWithHistory(query, []), true, query);
+  }
+  for (const query of ["oops I made a mistake", "What OS should I install on my laptop?", "Tell me a joke"]) {
+    assert.equal(rag.isCollegeRelatedWithHistory(query, []), false, query);
+  }
+});
+
+test("grounded prompt headings and language follow the question's language", () => {
+  const passages = [{ document_name: "Sem 2.pdf", page_number: 15, text: "Q2 Define a complete binary tree." }];
+
+  const english = rag.buildSystemPrompt(
+    "Base prompt", "matched", passages,
+    "What do the uploaded Data Structures documents say about binary trees?"
+  );
+  assert.ok(english.includes("### <Subject> — Topics covered in the notes"));
+  assert.ok(english.includes("LANGUAGE: The student's question is in English."));
+  assert.ok(english.includes("Do not use Hindi or Hinglish words or headings."));
+  assert.ok(!english.includes("Notes mein"), "no Hinglish heading or example in an English prompt");
+  assert.ok(!english.includes("LANGUAGE: The student's question is in Hinglish"));
+
+  const hinglish = rag.buildSystemPrompt("Base prompt", "matched", passages, "HMT ke important sawal batao");
+  assert.ok(hinglish.includes("### <Subject> — Notes mein covered topics"));
+  assert.ok(hinglish.includes("LANGUAGE: The student's question is in Hinglish."));
+  assert.ok(hinglish.includes("write the introduction and your own sentences in Hinglish"));
+  assert.ok(!hinglish.includes("Topics covered in the notes"));
+  assert.ok(!hinglish.includes("LANGUAGE: The student's question is in English"));
+
+  // Grounding, citation and Sources rules are identical in both languages.
+  const rules = (prompt) => prompt.slice(prompt.indexOf("Answer rules:"), prompt.indexOf("Format for questions"));
+  assert.equal(rules(english), rules(hinglish));
+});
+
+test("prompts never let the model invent where a college resource is located", () => {
+  for (const status of ["empty", "oversized", "unavailable"]) {
+    const prompt = rag.buildSystemPrompt("Base prompt", status, [], "Rock Mechanics end sem PYQ");
+    assert.ok(prompt.includes(
+      "Never say or suggest where a college document, past paper, notes, syllabus or other resource can be found or obtained"
+    ), status);
+    assert.ok(prompt.includes("learning platforms (such as Moodle, Canvas or Google Classroom)"), status);
+    assert.ok(prompt.includes("libraries, shelves or racks, departments, offices"), status);
+    assert.ok(prompt.includes("say only that the approved Sahyog college documents did not show where it is available"), status);
+    assert.ok(!prompt.includes("You may suggest checking the official NIT Raipur website"), status);
+    // General help is still allowed and clearly separated.
+    assert.ok(prompt.includes("You may still explain general educational concepts usefully"), status);
+  }
+
+  const grounded = rag.buildSystemPrompt("Base prompt", "matched", [
+    { document_name: "ESE.pdf", page_number: 1, text: "Q1 Explain normalization." },
+  ]);
+  assert.ok(grounded.includes("only if a passage explicitly states that location, and cite it"));
+  assert.ok(grounded.includes("Never add such locations from general knowledge, not even in the General explanation section."));
+
+  // Ordinary chat keeps the unrestricted base prompt.
+  assert.equal(rag.buildSystemPrompt("Base prompt", "not_attempted", [], "Where can I learn Python?"), "Base prompt");
+});
