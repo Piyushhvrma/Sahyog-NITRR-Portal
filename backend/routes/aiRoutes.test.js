@@ -41,6 +41,9 @@ let appServer;
 let ragRequests;
 let ragHealthChecks = 0;
 let ragReply;
+// /analytics/* calls are recorded separately so the /search assertions below stay exact.
+let analyticsRequests;
+let analyticsReply;
 let groqRequests;
 let groqReply;
 // Optional per-call override: (callIndex) => ({ status, body }). Default: groqReply, finish "stop".
@@ -95,6 +98,13 @@ before(async () => {
       body += chunk;
     });
     req.on("end", () => {
+      if (req.url.startsWith("/analytics/")) {
+        analyticsRequests.push({ url: req.url, secret: req.headers["x-rag-secret"], body: JSON.parse(body) });
+        const { status, payload } = analyticsReply(req.url, JSON.parse(body));
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+        return;
+      }
       ragRequests.push({ secret: req.headers["x-rag-secret"], body: JSON.parse(body) });
       const { status, payload } = ragReply();
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -125,6 +135,8 @@ beforeEach(() => {
     aiLimiter.resetKey(key);
   }
   ragRequests = [];
+  analyticsRequests = [];
+  analyticsReply = () => ({ status: 404, payload: { detail: "Not Found" } });
   groqRequests = [];
   groqResponder = null;
   ragReply = () => ({
@@ -698,5 +710,101 @@ test("complete answers keep grounding, language, notices and routing in every ch
     assert.equal(groqRequests[0].reasoning_effort, "low", label);
     assert.equal(ragRequests.length, noRag ? 0 : ragResponse?.().status === 503 ? 2 : 1, label);
     check(body, groqRequests[0]);
+  }
+});
+
+// ---- PYQ analytics -------------------------------------------------------------------------------------
+const ANALYTICS_COVERAGE = {
+  approved_documents_indexed: 361, documents_without_extractable_questions: 9, papers_in_scope: 934,
+  papers_in_scope_with_known_session: 543, questions_in_scope_with_unknown_session: 1458,
+};
+const REPEATS_FIXTURE = {
+  resolution: { requested: null, subjects: [], absent: false },
+  summary: { papers_compared: 543, papers_in_scope: 934, sessions_compared: 28, exact_repeats: 2,
+    changed_value_repeats: 0, possible_near_repeats: 66,
+    conclusion: "Exact repetition is limited: 2 question(s) re-appeared in a later examination (543 papers with a known session compared); 66 possible near-repeat pair(s) need manual checking." },
+  exact: [{ subject: "Power System Analysis", text: "Discuss Decoupled Newton method for load flow studies.",
+    appeared_in: [{ session: "Autumn 2021", exam_type: null }, { session: "Autumn 2023", exam_type: null }],
+    citations: [{ file_name: "EE End sem 2021 pyqs.pdf", folder: "3RD YEAR/5TH SEMESTER/ELECTRICAL ENGINEERING/PYQS", page: 5, session: "Autumn 2021", exam_type: "end" }] }],
+  changed_values: [], possible_near: [], recurring_topics: [],
+  teacher_attribution: { available: false, statement: "These documents can show question repetition across examinations, but they cannot establish whether a particular teacher repeats questions." },
+  coverage: ANALYTICS_COVERAGE,
+};
+
+test("PYQ analytics questions are answered from the analytics index without Groq or /search", async () => {
+  analyticsReply = () => ({ status: 200, payload: REPEATS_FIXTURE });
+  const { status, body } = await chat("Do NIT Raipur teachers repeat PYQs?");
+
+  assert.equal(status, 200);
+  assert.deepEqual(Object.keys(body).sort(), ["reply", "success"]);
+  assert.equal(analyticsRequests.length, 1);
+  assert.equal(analyticsRequests[0].url, "/analytics/repeats");
+  assert.equal(analyticsRequests[0].secret, "test-rag-secret");
+  assert.deepEqual(analyticsRequests[0].body, { kind: "all" });
+  assert.equal(groqRequests.length, 0, "Groq never writes analytics counts");
+  assert.equal(ragRequests.length, 0);
+  assert.match(body.reply, /\*\*Exact repeated questions:\*\* 2/);
+  assert.match(body.reply, /543 of 934 in scope/);
+  assert.match(body.reply, /EE End sem 2021 pyqs\.pdf, p\. 5/);
+  assert.match(body.reply, /cannot establish whether a particular teacher repeats questions/);
+});
+
+test("constrained subject PYQ requests send branch and semester as real filters", async () => {
+  analyticsReply = () => ({ status: 200, payload: {
+    resolution: { subjects: ["Distributed Systems"], absent: true }, total_papers: 0, papers: [],
+    no_match_reason: "No approved paper for Distributed Systems exists in the corpus (361 approved documents searched).",
+    related_questions: [], coverage: { ...ANALYTICS_COVERAGE, papers_in_scope: 0 } } });
+  const { body } = await chat("Sem 7 IT distributed systums pyqs?", ["NIT Raipur data structure pyqs", "any other subject pyqs?"]);
+
+  assert.deepEqual(analyticsRequests[0].body, { subject_query: "distributed systums", branch: "IT", semester: 7, limit: 8 });
+  assert.equal(ragRequests.length, 0);
+  assert.match(body.reply, /No matching approved paper was found/);
+  assert.doesNotMatch(body.reply, /Data Structures/);
+});
+
+test("analytics follow-ups carry subject and year from the earlier question", async () => {
+  analyticsReply = () => ({ status: 200, payload: REPEATS_FIXTURE });
+  await chat("What about 2022?", ["Most repeated questions in Data Structures?", "Show exact repeats."]);
+
+  assert.deepEqual(analyticsRequests[0].body, { subject_query: "Data Structures", year: 2022, kind: "all" });
+});
+
+test("analytics failure falls back to the existing answer path with an honest notice", async () => {
+  groqReply = "Data structure topics include hashing [1].";
+  const { status, body } = await chat("Which DS topics should I prepare first?");
+
+  assert.equal(status, 200);
+  assert.equal(analyticsRequests.length, 1);
+  assert.equal(ragRequests.length, 1, "the existing grounded search still runs");
+  assert.match(body.reply, /^_Corpus-wide PYQ analysis could not be completed right now/);
+  assert.ok(body.reply.includes("- [1] DS U4\\.pdf, p. 1"));
+});
+
+test("malformed analytics data is never rendered", async () => {
+  analyticsReply = () => ({ status: 200, payload: { query: "q", count: 0, results: [] } });
+  groqReply = "General answer.";
+  const { body } = await chat("Any other subjects' PYQs?");
+
+  assert.match(body.reply, /Corpus-wide PYQ analysis could not be completed/);
+  assert.equal(groqRequests.length, 1);
+});
+
+test("general chat never calls the analytics endpoints", async () => {
+  groqReply = "Paris.";
+  for (const message of ["What is the capital of France?", "Compare Python and Java"]) {
+    await chat(message);
+  }
+  assert.equal(analyticsRequests.length, 0);
+  assert.equal(ragRequests.length, 0);
+});
+
+test("analytics is skipped when RAG is disabled", async () => {
+  process.env.RAG_ENABLED = "false";
+  try {
+    groqReply = "General study advice.";
+    await chat("Do NIT Raipur teachers repeat PYQs?");
+    assert.equal(analyticsRequests.length, 0);
+  } finally {
+    process.env.RAG_ENABLED = "true";
   }
 });

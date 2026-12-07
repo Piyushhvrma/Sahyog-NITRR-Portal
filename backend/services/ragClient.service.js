@@ -31,6 +31,12 @@ const HINGLISH_FOLLOW_UP_PATTERN =
 const FOLLOW_UP_REFERENCE_PATTERN =
   /\b(?:it|that|this|those|them|there|same|its|their|iske|uske|isme|usme|iska|uska|inke|unke)\b/i;
 
+// "it" is a pronoun only as "it"/"It": "IT" (all capitals) is the Information Technology branch, so
+// "Sem 7 IT distributed systems PYQs" is a new question, not a follow-up.
+function withoutBranchIT(text) {
+  return text.replace(/\bIT\b/g, " ");
+}
+
 // Overview questions ("important topics", "syllabus", "unit") need breadth: notes such as
 // DS U4.pdf store one short heading per chunk, so 5 passages miss half the topics.
 // The RAG API caps top_k at 10, and MAX_CONTEXT_CHARS still bounds the prompt size.
@@ -68,11 +74,12 @@ function isFollowUp(message) {
   }
 
   const normalized = message.trim();
+  const pronounText = withoutBranchIT(normalized).trim();
   return (
-    FOLLOW_UP_PATTERN.test(normalized) ||
+    FOLLOW_UP_PATTERN.test(pronounText) ||
     HINGLISH_FOLLOW_UP_PATTERN.test(normalized) ||
     (normalized.split(/\s+/).length <= 6 &&
-      FOLLOW_UP_REFERENCE_PATTERN.test(normalized))
+      FOLLOW_UP_REFERENCE_PATTERN.test(pronounText))
   );
 }
 
@@ -628,6 +635,7 @@ function getUnverifiedNotice(status) {
 module.exports = {
   MAX_QUERY_LENGTH,
   RagUnavailableError,
+  getRequestConfig,
   appendCitations,
   buildContext,
   buildSystemPrompt,

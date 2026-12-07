@@ -3,6 +3,8 @@ const https = require("https");
 
 const jwtAuth = require("../middleware/jwtAuth");
 const rag = require("../services/ragClient.service");
+const pyq = require("../services/pyqAnalytics.service");
+const { ANALYTICS_UNAVAILABLE_NOTICE, formatAnalytics } = require("../services/pyqFormat.service");
 const { formatMarkdown } = require("../services/markdownFormat.service");
 
 const {
@@ -246,8 +248,42 @@ router.post(
         });
       }
 
+      // PYQ analytics questions (repeats, topic priorities, year-wise comparison, subject discovery,
+      // constrained paper search) are answered from the corpus-wide analytics index and rendered
+      // deterministically; no Groq call, so no generated counts or citations. On any analytics failure
+      // the existing college answer path runs, labelled as not a complete analysis.
+      let analyticsFailed = false;
+      const analyticsRequest = rag.isEnabled()
+        ? pyq.detectAnalyticsRequest(message, history)
+        : null;
+      if (analyticsRequest) {
+        try {
+          const data = await pyq.runAnalytics(analyticsRequest);
+          const analyticsReply = formatAnalytics(analyticsRequest.intent, data, analyticsRequest, {
+            hinglish: rag.isHinglish(message),
+          });
+          console.info("[PYQ analytics] Answered from the analytics index.", {
+            intent: analyticsRequest.intent,
+            inherited: analyticsRequest.inherited,
+            userId: req.user?.id || null,
+          });
+          return res.status(200).json({
+            success: true,
+            reply: analyticsReply,
+          });
+        } catch (error) {
+          analyticsFailed = true;
+          console.error("[PYQ analytics] Analysis failed; using the existing answer path.", {
+            intent: analyticsRequest.intent,
+            message: error.message,
+            statusCode: error.statusCode || null,
+            userId: req.user?.id || null,
+          });
+        }
+      }
+
       const collegeRelated =
-        rag.isCollegeRelatedWithHistory(message, history);
+        analyticsFailed || rag.isCollegeRelatedWithHistory(message, history);
       let ragOutcome = {
         status: "not_attempted",
         results: [],
@@ -364,6 +400,9 @@ router.post(
           contextResults.length && !citedSources ? "uncited" : ragOutcome.status
         )
         : null;
+      if (analyticsFailed) {
+        finalReply = `${ANALYTICS_UNAVAILABLE_NOTICE}\n\n${finalReply}`;
+      }
       if (unverifiedNotice) {
         finalReply = `${unverifiedNotice}\n\n${finalReply}`;
       }
