@@ -4,7 +4,7 @@ const https = require("https");
 const jwtAuth = require("../middleware/jwtAuth");
 const rag = require("../services/ragClient.service");
 const pyq = require("../services/pyqAnalytics.service");
-const { ANALYTICS_UNAVAILABLE_NOTICE, formatAnalytics } = require("../services/pyqFormat.service");
+const { formatAnalytics } = require("../services/pyqFormat.service");
 const { formatMarkdown } = require("../services/markdownFormat.service");
 
 const {
@@ -250,9 +250,10 @@ router.post(
 
       // PYQ analytics questions (repeats, topic priorities, year-wise comparison, subject discovery,
       // constrained paper search) are answered from the corpus-wide analytics index and rendered
-      // deterministically; no Groq call, so no generated counts or citations. On any analytics failure
-      // the existing college answer path runs, labelled as not a complete analysis.
-      let analyticsFailed = false;
+      // deterministically; no Groq call, so no generated counts or citations. If the analysis cannot run
+      // (index warming up after a restart, timeout, service down), the student gets an explicit
+      // "temporarily unavailable, ask again" reply instead of a generic answer. HTTP 200 + success:false
+      // because the AI Buddy page shows `reply` only for 2xx responses.
       const analyticsRequest = rag.isEnabled()
         ? pyq.detectAnalyticsRequest(message, history)
         : null;
@@ -272,18 +273,23 @@ router.post(
             reply: analyticsReply,
           });
         } catch (error) {
-          analyticsFailed = true;
-          console.error("[PYQ analytics] Analysis failed; using the existing answer path.", {
+          console.error("[PYQ analytics] Analysis could not run; told the student to retry.", {
             intent: analyticsRequest.intent,
             message: error.message,
             statusCode: error.statusCode || null,
+            analyticsStatus: error.analyticsStatus || null,
+            retryAfter: error.retryAfter || null,
             userId: req.user?.id || null,
+          });
+          return res.status(200).json({
+            success: false,
+            reply: pyq.unavailableReply(error, { hinglish: rag.isHinglish(message) }),
           });
         }
       }
 
       const collegeRelated =
-        analyticsFailed || rag.isCollegeRelatedWithHistory(message, history);
+        rag.isCollegeRelatedWithHistory(message, history);
       let ragOutcome = {
         status: "not_attempted",
         results: [],
@@ -400,9 +406,6 @@ router.post(
           contextResults.length && !citedSources ? "uncited" : ragOutcome.status
         )
         : null;
-      if (analyticsFailed) {
-        finalReply = `${ANALYTICS_UNAVAILABLE_NOTICE}\n\n${finalReply}`;
-      }
       if (unverifiedNotice) {
         finalReply = `${unverifiedNotice}\n\n${finalReply}`;
       }

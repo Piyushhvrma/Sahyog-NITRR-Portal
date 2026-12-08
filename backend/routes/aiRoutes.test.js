@@ -100,9 +100,14 @@ before(async () => {
     req.on("end", () => {
       if (req.url.startsWith("/analytics/")) {
         analyticsRequests.push({ url: req.url, secret: req.headers["x-rag-secret"], body: JSON.parse(body) });
-        const { status, payload } = analyticsReply(req.url, JSON.parse(body));
-        res.writeHead(status, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(payload));
+        const { status, payload, delayMs = 0 } = analyticsReply(req.url, JSON.parse(body));
+        setTimeout(() => {
+          if (res.destroyed) {
+            return;
+          }
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payload));
+        }, delayMs);
         return;
       }
       ragRequests.push({ secret: req.headers["x-rag-secret"], body: JSON.parse(body) });
@@ -285,7 +290,7 @@ test("fallback answers are told not to invent where college resources are locate
     groqRequests = [];
     ragReply = reply;
     groqReply = "General study advice.";
-    const { status, body } = await chat("Mining 5th sem Rock Mechanics end sem PYQ");
+    const { status, body } = await chat("Rock Mechanics end sem PYQ");
 
     const systemPrompt = groqRequests[0].messages[0].content;
     assert.equal(status, 200, label);
@@ -296,7 +301,7 @@ test("fallback answers are told not to invent where college resources are locate
     assert.doesNotMatch(body.reply, /\*\*Sources\*\*/, label);
     assert.equal(
       groqRequests[0].messages[1].content,
-      `Mining 5th sem Rock Mechanics end sem PYQ\n\n${LOCATION_HINT}`,
+      `Rock Mechanics end sem PYQ\n\n${LOCATION_HINT}`,
       label
     );
   }
@@ -668,7 +673,7 @@ test("complete answers keep grounding, language, notices and routing in every ch
     },
     {
       label: "RAG-unreachable fallback",
-      message: "Mining 5th sem Rock Mechanics end sem PYQ",
+      message: "Rock Mechanics end sem PYQ",
       rag: () => ({ status: 503, payload: { detail: "down" } }),
       reply: "General Rock Mechanics study tips.",
       check: (body) => {
@@ -769,24 +774,114 @@ test("analytics follow-ups carry subject and year from the earlier question", as
   assert.deepEqual(analyticsRequests[0].body, { subject_query: "Data Structures", year: 2022, kind: "all" });
 });
 
-test("analytics failure falls back to the existing answer path with an honest notice", async () => {
-  groqReply = "Data structure topics include hashing [1].";
+test("a failed corpus analysis returns an explicit retry message, never a generic answer", async () => {
+  // Default fake: the analytics endpoint answers 404 (e.g. not deployed yet).
   const { status, body } = await chat("Which DS topics should I prepare first?");
 
-  assert.equal(status, 200);
+  assert.equal(status, 200, "the AI Buddy page shows `reply` only for 2xx responses");
+  assert.equal(body.success, false);
   assert.equal(analyticsRequests.length, 1);
-  assert.equal(ragRequests.length, 1, "the existing grounded search still runs");
-  assert.match(body.reply, /^_Corpus-wide PYQ analysis could not be completed right now/);
-  assert.ok(body.reply.includes("- [1] DS U4\\.pdf, p. 1"));
+  assert.equal(ragRequests.length, 0, "no fallback document search is passed off as the analysis");
+  assert.equal(groqRequests.length, 0, "no generic Groq advice");
+  assert.match(body.reply, /^### PYQ analysis is temporarily unavailable/);
+  assert.match(body.reply, /not giving a guessed answer/);
 });
 
 test("malformed analytics data is never rendered", async () => {
   analyticsReply = () => ({ status: 200, payload: { query: "q", count: 0, results: [] } });
-  groqReply = "General answer.";
   const { body } = await chat("Any other subjects' PYQs?");
 
-  assert.match(body.reply, /Corpus-wide PYQ analysis could not be completed/);
-  assert.equal(groqRequests.length, 1);
+  assert.equal(body.success, false);
+  assert.match(body.reply, /PYQ analysis is temporarily unavailable/);
+  assert.equal(groqRequests.length, 0);
+});
+
+test("first analytics request after a restart: warming up is explained with a retry time", async () => {
+  analyticsReply = () => ({ status: 503, payload: { detail: { status: "warming_up", retry_after: 25,
+    message: "The PYQ analytics index is being prepared; retry shortly." } } });
+  const { status, body } = await chat("Do NIT Raipur teachers repeat PYQs?");
+
+  assert.equal(status, 200);
+  assert.equal(body.success, false);
+  assert.equal(analyticsRequests.length, 1, "a structured warming-up answer is not retried in a loop");
+  assert.equal(groqRequests.length, 0);
+  assert.equal(ragRequests.length, 0);
+  assert.match(body.reply, /^### PYQ analysis is getting ready/);
+  assert.match(body.reply, /send the same question again in about 25 seconds/);
+});
+
+test("then the same question succeeds once the index is ready", async () => {
+  let call = 0;
+  analyticsReply = () => (call++ === 0
+    ? { status: 503, payload: { detail: { status: "warming_up", retry_after: 20 } } }
+    : { status: 200, payload: REPEATS_FIXTURE });
+  const first = await chat("Do NIT Raipur teachers repeat PYQs?");
+  const second = await chat("Do NIT Raipur teachers repeat PYQs?");
+
+  assert.match(first.body.reply, /getting ready/);
+  assert.equal(second.body.success, true);
+  assert.match(second.body.reply, /\*\*Exact repeated questions:\*\* 2/);
+});
+
+test("a transient proxy error during wake-up is retried once and then answered", async () => {
+  let call = 0;
+  analyticsReply = () => (call++ === 0
+    ? { status: 502, payload: "Bad Gateway" }
+    : { status: 200, payload: REPEATS_FIXTURE });
+  const { body } = await chat("Do NIT Raipur teachers repeat PYQs?");
+
+  assert.equal(analyticsRequests.length, 2);
+  assert.equal(body.success, true);
+  assert.match(body.reply, /PYQ repetition analysis/);
+});
+
+test("an analytics timeout is reported as unavailable, not as a generic answer", async () => {
+  analyticsReply = () => ({ status: 200, payload: REPEATS_FIXTURE, delayMs: 3500 });   // RAG_TIMEOUT_MS=2000
+  const started = Date.now();
+  const { body } = await chat("Do NIT Raipur teachers repeat PYQs?");
+
+  assert.ok(Date.now() - started < 3400, "the portal gives up at its timeout");
+  assert.equal(body.success, false);
+  assert.match(body.reply, /PYQ analysis is temporarily unavailable/);
+  assert.equal(groqRequests.length, 0);
+});
+
+test("no matching subject is a normal answer, not an analytics failure", async () => {
+  analyticsReply = () => ({ status: 200, payload: {
+    resolution: { subjects: ["Distributed Systems"], absent: true }, total_papers: 0, papers: [],
+    no_match_reason: "No approved paper for Distributed Systems exists in the corpus (361 approved documents searched).",
+    related_questions: [], coverage: { ...ANALYTICS_COVERAGE, papers_in_scope: 0 } } });
+  const { body } = await chat("Sem 7 IT Distributed Systems PYQs?");
+
+  assert.equal(body.success, true);
+  assert.match(body.reply, /No matching approved paper was found/);
+  assert.doesNotMatch(body.reply, /temporarily unavailable|getting ready/);
+});
+
+test("general chat is answered immediately while an analytics request is still waiting", async () => {
+  analyticsReply = () => ({ status: 200, payload: REPEATS_FIXTURE, delayMs: 1500 });
+  groqReply = "Paris.";
+  const slow = chat("Do NIT Raipur teachers repeat PYQs?");
+  const started = Date.now();
+  const general = await chat("What is the capital of France?");
+
+  assert.ok(Date.now() - started < 1000, "general chat does not wait for analytics");
+  assert.equal(general.body.reply, "Paris.");
+  await slow;
+});
+
+test("OCR-cleaned text is displayed with a label while citations stay the original source", async () => {
+  analyticsReply = () => ({ status: 200, payload: { ...REPEATS_FIXTURE, exact: [{
+    ...REPEATS_FIXTURE.exact[0],
+    text: "Apply BFS to traverse the graph considering V1 as the starting point. Vi is Va Mera) : Ms , pie ~S",
+    display_text: "Apply BFS to traverse the graph considering V1 as the starting point. [unreadable text omitted]",
+    ocr_quality: "partial",
+  }] } });
+  const { body } = await chat("Do NIT Raipur teachers repeat PYQs?");
+
+  assert.match(body.reply, /starting point\. \\\[unreadable text omitted\\\] _\(partly unreadable scan\)_/);
+  assert.doesNotMatch(body.reply, /Va Mera/);
+  assert.match(body.reply, /EE End sem 2021 pyqs\.pdf, p\. 5/, "the citation is unchanged");
 });
 
 test("general chat never calls the analytics endpoints", async () => {

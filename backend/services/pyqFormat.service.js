@@ -30,6 +30,14 @@ function cite(c) {
   return `${esc(c.file_name)}${page}${folder ? ` (${esc(folder)})` : ""} — ${esc(session)}`;
 }
 
+// Question text for display: the RAG service's OCR-cleaned `display_text` when present (the original `text`
+// otherwise), with a visible label when the scan is partly unreadable. Citations are rendered separately and
+// always come from the untouched source reference.
+function qtext(item, n = 170) {
+  const shown = esc(trunc(item?.display_text || item?.text, n));
+  return item?.ocr_quality === "partial" ? `${shown} _(partly unreadable scan)_` : shown;
+}
+
 function scopeLabel(filters = {}, resolution = {}) {
   const parts = [];
   const subjects = resolution.subjects || [];
@@ -106,7 +114,7 @@ function formatRepeats(data, request, hinglish) {
   const exact = [...(data.exact || []), ...(data.changed_values || [])].slice(0, MAX_ROWS);
   if (exact.length) {
     out.push("", "**Exact repeats**", "", table(["Question", "Appeared in", "Evidence"], exact.map((r) => [
-      esc(trunc(r.text || (r.texts || [])[0])) + (r.texts ? " _(values changed)_" : ""),
+      qtext(r.text ? r : { ...r, text: (r.texts || [])[0] }) + (r.texts ? " _(values changed)_" : ""),
       esc((r.appeared_in || []).map((o) => `${o.session}${o.exam_type ? ` ${o.exam_type}-sem` : ""}`).join("; ")),
       (r.citations || []).slice(0, 3).map(cite).join(" · "),
     ])));
@@ -115,8 +123,8 @@ function formatRepeats(data, request, hinglish) {
   if (near.length) {
     out.push("", "**Possible near-repeats** (similar wording, not confirmed — compare both questions)");
     near.forEach((n, i) => {
-      out.push("", `${i + 1}. "${esc(trunc(n.a.text, 150))}" — ${cite(n.a)}`,
-        `   "${esc(trunc(n.b.text, 150))}" — ${cite(n.b)}`);
+      out.push("", `${i + 1}. "${qtext(n.a, 150)}" — ${cite(n.a)}`,
+        `   "${qtext(n.b, 150)}" — ${cite(n.b)}`);
     });
   }
   const topics = (data.recurring_topics || []).slice(0, 6);
@@ -151,7 +159,7 @@ function formatTopics(data, request, hinglish, priorities = false) {
     : ["Topic", "Subject", "Papers", "Sessions", "Example (source)"];
   out.push(table(headers, rows.map((t) => {
     const ex = (t.examples || [])[0];
-    const example = ex ? `"${esc(trunc(ex.text, 110))}" — ${cite(ex)}` : "";
+    const example = ex ? `"${qtext(ex, 110)}" — ${cite(ex)}` : "";
     return priorities
       ? [esc(t.topic) + (t.kind === "automatic key phrase" ? " _(auto)_" : ""), `${t.papers} of ${t.papers_total}`,
         `${t.coverage_pct}%`, t.priority, esc(t.latest_session || "unknown"), example]
@@ -243,7 +251,7 @@ function formatPapers(data, request) {
     if (related.length) {
       out.push("", "**Related questions from other subjects** (not papers of the requested subject):");
       for (const r of related.slice(0, 6)) {
-        out.push(`- "${esc(trunc(r.text, 150))}" — ${esc(r.subject || "subject unknown")}, ${cite(r)}`);
+        out.push(`- "${qtext(r, 150)}" — ${esc(r.subject || "subject unknown")}, ${cite(r)}`);
       }
     }
     out.push("", coverageLine(data.coverage));
@@ -261,7 +269,7 @@ function formatPapers(data, request) {
   for (const p of samples) {
     out.push("", `**${esc(p.subject || "Subject not stated")} — ${esc(p.session || "session unknown")}${p.exam_type ? ` ${esc(p.exam_type)}-sem` : ""}**`);
     for (const q of p.sample_questions.slice(0, 4)) {
-      out.push(`- ${q.question_number ? `${esc(q.question_number)}: ` : ""}${esc(trunc(q.text, 160))} — ${cite(q)}`);
+      out.push(`- ${q.question_number ? `${esc(q.question_number)}: ` : ""}${qtext(q, 160)} — ${cite(q)}`);
     }
   }
   out.push("", coverageLine(data.coverage));
@@ -289,7 +297,4 @@ function formatAnalytics(intent, data, request, { hinglish = false } = {}) {
   }
 }
 
-const ANALYTICS_UNAVAILABLE_NOTICE =
-  "_Corpus-wide PYQ analysis could not be completed right now, so this is not a complete analysis of all stored papers._";
-
-module.exports = { ANALYTICS_UNAVAILABLE_NOTICE, cite, esc, formatAnalytics, scopeLabel };
+module.exports = { cite, esc, formatAnalytics, qtext, scopeLabel };

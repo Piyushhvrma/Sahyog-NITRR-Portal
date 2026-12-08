@@ -241,7 +241,18 @@ function postAnalytics(path, payload) {
       response.on("error", () => finish(new rag.RagUnavailableError("Analytics response failed.")));
       response.on("end", () => {
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          finish(new rag.RagUnavailableError(`Analytics returned HTTP ${response.statusCode}.`, response.statusCode));
+          const error = new rag.RagUnavailableError(`Analytics returned HTTP ${response.statusCode}.`, response.statusCode);
+          // The RAG service explains a 503: {"detail": {"status": "warming_up", "retry_after": 25}}.
+          try {
+            const detail = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.detail;
+            if (detail && typeof detail.status === "string") {
+              error.analyticsStatus = detail.status;
+              error.retryAfter = Number.isInteger(detail.retry_after) ? detail.retry_after : null;
+            }
+          } catch {
+            // Not the analytics service's JSON (e.g. a proxy page): treated as a plain HTTP failure.
+          }
+          finish(error);
           return;
         }
         try {
@@ -270,8 +281,18 @@ const REQUIRED_KEYS = {
   papers: ["papers", "total_papers", "coverage"],
 };
 
+const RETRY_DELAY_MS = 1500;
+
+// A dropped connection or a bare proxy 502/503/504 (Render waking the service) is worth one quick retry.
+// A structured "warming_up"/"unavailable" answer or a timeout is not: the service already waited for it.
+function isTransientAnalyticsError(error) {
+  return error instanceof rag.RagUnavailableError && !error.analyticsStatus &&
+    (error.message === "Analytics request failed." || error.message === "Analytics response failed." ||
+      [502, 503, 504].includes(error.statusCode));
+}
+
 /** Calls the analytics endpoint for a detected request; rejects on transport, HTTP or shape errors. */
-async function runAnalytics(request, post = postAnalytics) {
+async function runAnalytics(request, post = postAnalytics, delayMs = RETRY_DELAY_MS) {
   const payload = { ...request.filters };
   if (request.intent === "repeats") {
     payload.kind = request.kind;
@@ -282,7 +303,16 @@ async function runAnalytics(request, post = postAnalytics) {
   if (request.intent === "papers") {
     payload.limit = 8;
   }
-  const data = await post(ENDPOINTS[request.intent], payload);
+  let data;
+  try {
+    data = await post(ENDPOINTS[request.intent], payload);
+  } catch (error) {
+    if (!isTransientAnalyticsError(error)) {
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    data = await post(ENDPOINTS[request.intent], payload);
+  }
   const missing = REQUIRED_KEYS[request.intent].filter((key) => !(data && key in data));
   if (missing.length) {
     throw new rag.RagUnavailableError("Analytics returned an unexpected response.");
@@ -290,8 +320,37 @@ async function runAnalytics(request, post = postAnalytics) {
   return data;
 }
 
+/**
+ * The reply when a requested corpus analysis could not run. It is explicit (no generic answer is shown
+ * as if it came from the stored papers) and tells the student when to ask again.
+ */
+function unavailableReply(error, { hinglish = false } = {}) {
+  const warming = error?.analyticsStatus === "warming_up";
+  const seconds = Math.min(Math.max(Number(error?.retryAfter) || 30, 10), 120);
+  if (warming) {
+    return [
+      "### PYQ analysis is getting ready",
+      "",
+      `The index of stored NIT Raipur papers is still loading after the service restarted, so I can't analyse them yet. **Please send the same question again in about ${seconds} seconds.**`,
+      hinglish ? "\n_Papers ka index abhi load ho raha hai — thodi der baad wahi sawal dobara poochiye._" : "",
+      "",
+      "_No answer was generated, so nothing unverified is shown._",
+    ].join("\n").replace(/\n{3,}/g, "\n\n");
+  }
+  return [
+    "### PYQ analysis is temporarily unavailable",
+    "",
+    "I couldn't complete the analysis of the stored NIT Raipur papers right now, so I'm not giving a guessed answer. **Please try again in a minute.**",
+    hinglish ? "\n_Abhi stored papers ka analysis nahi ho paaya — ek minute baad dobara try kijiye._" : "",
+    "",
+    "_No answer was generated, so nothing unverified is shown._",
+  ].join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
 module.exports = {
   ENDPOINTS,
+  isTransientAnalyticsError,
+  unavailableReply,
   detectAnalyticsRequest,
   detectBranch,
   detectSemester,

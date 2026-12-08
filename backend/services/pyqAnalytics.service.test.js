@@ -177,3 +177,43 @@ test("markdown in source text is escaped so tables cannot break", () => {
   assert.equal(fmt.cite({ file_name: "ECE_25.pdf", folder: "", page: null, session: null }),
     "ECE\\_25.pdf, page not recorded — session unknown");
 });
+
+// ---- first-request reliability and OCR display ----------------------------------------------------
+test("only plain transient failures are retried; structured warming-up and timeouts are not", async () => {
+  const transient = new rag.RagUnavailableError("Analytics returned HTTP 502.", 502);
+  const warming = Object.assign(new rag.RagUnavailableError("Analytics returned HTTP 503.", 503),
+    { analyticsStatus: "warming_up", retryAfter: 25 });
+  assert.equal(pyq.isTransientAnalyticsError(transient), true);
+  assert.equal(pyq.isTransientAnalyticsError(new rag.RagUnavailableError("Analytics request failed.")), true);
+  assert.equal(pyq.isTransientAnalyticsError(warming), false);
+  assert.equal(pyq.isTransientAnalyticsError(new rag.RagUnavailableError("Analytics request timed out.")), false);
+
+  let calls = 0;
+  const ok = { summary: {}, exact: [], teacher_attribution: {}, coverage: {} };
+  await pyq.runAnalytics(detect("Do NIT Raipur teachers repeat PYQs?"),
+    async () => { calls += 1; if (calls === 1) throw transient; return ok; }, 0);
+  assert.equal(calls, 2);
+  calls = 0;
+  await assert.rejects(() => pyq.runAnalytics(detect("Do NIT Raipur teachers repeat PYQs?"),
+    async () => { calls += 1; throw warming; }, 0));
+  assert.equal(calls, 1);
+});
+
+test("unavailable replies are explicit, give a retry time and never contain an answer", () => {
+  const warming = pyq.unavailableReply({ analyticsStatus: "warming_up", retryAfter: 25 });
+  assert.match(warming, /^### PYQ analysis is getting ready/);
+  assert.match(warming, /about 25 seconds/);
+  assert.match(warming, /No answer was generated/);
+  const down = pyq.unavailableReply(new rag.RagUnavailableError("Analytics request timed out."), { hinglish: true });
+  assert.match(down, /^### PYQ analysis is temporarily unavailable/);
+  assert.match(down, /dobara try kijiye/);
+  assert.match(pyq.unavailableReply({ analyticsStatus: "warming_up", retryAfter: 9999 }), /about 120 seconds/);
+});
+
+test("display text replaces OCR debris and is labelled; plain text is shown as is", () => {
+  assert.equal(fmt.qtext({ text: "Explain hashing.", display_text: "Explain hashing.", ocr_quality: "good" }),
+    "Explain hashing.");
+  assert.equal(fmt.qtext({ text: "Explain hashing. Vi Va", display_text: "Explain hashing. [unreadable text omitted]",
+    ocr_quality: "partial" }), "Explain hashing. \\[unreadable text omitted\\] _(partly unreadable scan)_");
+  assert.equal(fmt.qtext({ text: "Older response without display fields." }), "Older response without display fields.");
+});
