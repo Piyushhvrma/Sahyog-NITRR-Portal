@@ -181,6 +181,29 @@ const AboutPage = () => {
               </a>
             </div>
 
+            {/* Contributor: Lucky Sanodiya */}
+            <div className="developer-profile official-developer-card" style={{ marginTop: "1rem" }}>
+              <span className="developer-small-label">Contributor</span>
+
+              <span className="developer-name-link" style={{ cursor: "default" }}>
+                Lucky Sanodiya
+              </span>
+
+              <span className="developer-role-inline">
+                RAG Pipeline & AI Integration
+              </span>
+
+              <a
+                href="https://www.linkedin.com/in/lucky-sanodiya-932482277/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="developer-email-link"
+                aria-label="Lucky Sanodiya on LinkedIn (opens in a new tab)"
+              >
+                LinkedIn Profile
+              </a>
+            </div>
+
             {/* Contributor: Pratyush Raj */}
             <div className="developer-profile official-developer-card" style={{ marginTop: "1rem" }}>
               <span className="developer-small-label">Contributor</span>
@@ -198,25 +221,6 @@ const AboutPage = () => {
                 className="developer-email-link"
               >
                 pratyushraz05@gmail.com
-              </a>
-            </div>
-
-            {/* Contributor: Lucky Sanodiya */}
-            <div className="developer-profile official-developer-card" style={{ marginTop: "1rem" }}>
-              <span className="developer-small-label">Contributor</span>
-
-              <span className="developer-name-link" style={{ cursor: "default" }}>
-                Lucky Sanodiya
-              </span>
-
-              <a
-                href="https://www.linkedin.com/in/lucky-sanodiya-932482277/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="developer-email-link"
-                aria-label="Lucky Sanodiya on LinkedIn (opens in a new tab)"
-              >
-                LinkedIn Profile
               </a>
             </div>
 
